@@ -1,0 +1,19 @@
+# .NET build artifacts
+bin/
+obj/
+out/
+publish/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vs/
+.vscode/
+*.log
+
+# Test results
+TestResults/
+coverage*.xml
+
+# Runtime user config next to build outputs (sample config can be tracked if needed)
+config.local.json

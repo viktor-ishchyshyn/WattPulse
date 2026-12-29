@@ -1,0 +1,151 @@
+<Window x:Class="WattPulse.Views.DiagnosticsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="WattPulse — Діагностика сенсорів"
+        Width="740"
+        Height="500"
+        MinWidth="600"
+        MinHeight="380"
+        WindowStartupLocation="CenterScreen"
+        Background="#0F172A"
+        Foreground="#F8FAFC"
+        FontFamily="Segoe UI">
+
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Margin="0,0,0,10">
+            <TextBlock Text="Діагностика сенсорів (LibreHardwareMonitor)"
+                       FontSize="16"
+                       FontWeight="Bold"
+                       Foreground="#F8FAFC" />
+            <TextBlock x:Name="SummaryText"
+                       Margin="0,4,0,0"
+                       FontSize="12"
+                       Foreground="#94A3B8"
+                       TextWrapping="Wrap" />
+        </StackPanel>
+
+        <!-- PawnIO Notice (shown only if PawnIO driver is not installed) -->
+        <Border x:Name="PawnIoWarningBox"
+                Grid.Row="1"
+                Visibility="Collapsed"
+                Background="#3B2314"
+                BorderBrush="#F59E0B"
+                BorderThickness="1"
+                CornerRadius="8"
+                Padding="12,8"
+                Margin="0,0,0,10">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="Драйвер PawnIO не встановлено. LibreHardwareMonitor 0.9.6 використовує підписаний PawnIO замість WinRing0 для читання Intel CPU Package Power (GPU та батарея працюють без нього)."
+                           Foreground="#FEF3C7"
+                           FontSize="11.5"
+                           TextWrapping="Wrap"
+                           VerticalAlignment="Center" />
+                <Button Grid.Column="1"
+                        Content="Відкрити pawnio.eu"
+                        Margin="10,0,0,0"
+                        Padding="10,5"
+                        Background="#D97706"
+                        Foreground="#FFFFFF"
+                        BorderThickness="0"
+                        Cursor="Hand"
+                        Click="OnOpenPawnIoClick" />
+            </Grid>
+        </Border>
+
+        <DataGrid x:Name="SensorsGrid"
+                  Grid.Row="2"
+                  AutoGenerateColumns="False"
+                  IsReadOnly="True"
+                  CanUserAddRows="False"
+                  HeadersVisibility="Column"
+                  GridLinesVisibility="Horizontal"
+                  HorizontalGridLinesBrush="#1E293B"
+                  Background="#111827"
+                  RowBackground="#111827"
+                  AlternatingRowBackground="#162033"
+                  Foreground="#E2E8F0"
+                  BorderBrush="#334155"
+                  BorderThickness="1">
+            <DataGrid.ColumnHeaderStyle>
+                <Style TargetType="DataGridColumnHeader">
+                    <Setter Property="Background" Value="#1E293B" />
+                    <Setter Property="Foreground" Value="#38BDF8" />
+                    <Setter Property="FontWeight" Value="SemiBold" />
+                    <Setter Property="Padding" Value="8,6" />
+                    <Setter Property="BorderBrush" Value="#334155" />
+                    <Setter Property="BorderThickness" Value="0,0,1,1" />
+                </Style>
+            </DataGrid.ColumnHeaderStyle>
+            <DataGrid.CellStyle>
+                <Style TargetType="DataGridCell">
+                    <Setter Property="Padding" Value="8,5" />
+                    <Setter Property="BorderThickness" Value="0" />
+                    <Setter Property="Template">
+                        <Setter.Value>
+                            <ControlTemplate TargetType="DataGridCell">
+                                <Border Padding="{TemplateBinding Padding}" Background="{TemplateBinding Background}">
+                                    <ContentPresenter VerticalAlignment="Center" />
+                                </Border>
+                            </ControlTemplate>
+                        </Setter.Value>
+                    </Setter>
+                </Style>
+            </DataGrid.CellStyle>
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="Тип" Binding="{Binding HardwareType}" Width="95" />
+                <DataGridTextColumn Header="Пристрій" Binding="{Binding HardwareName}" Width="*" />
+                <DataGridTextColumn Header="Категорія" Binding="{Binding SensorType}" Width="85" />
+                <DataGridTextColumn Header="Сенсор" Binding="{Binding SensorName}" Width="165" />
+                <DataGridTextColumn Header="Значення" Binding="{Binding ValueDisplay}" Width="110" />
+            </DataGrid.Columns>
+        </DataGrid>
+
+        <Grid Grid.Row="3" Margin="0,12,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <Button Grid.Column="0"
+                    Content="Оновити"
+                    Padding="12,6"
+                    Background="#1E293B"
+                    Foreground="#F8FAFC"
+                    BorderBrush="#334155"
+                    Cursor="Hand"
+                    Click="OnRefreshClick" />
+
+            <Button Grid.Column="1"
+                    Content="Копіювати звіт"
+                    Margin="8,0,0,0"
+                    Padding="12,6"
+                    Background="#1E293B"
+                    Foreground="#F8FAFC"
+                    BorderBrush="#334155"
+                    Cursor="Hand"
+                    Click="OnCopyReportClick" />
+
+            <Button Grid.Column="3"
+                    Content="Закрити"
+                    Padding="14,6"
+                    Background="#0284C7"
+                    Foreground="#FFFFFF"
+                    BorderThickness="0"
+                    Cursor="Hand"
+                    Click="OnCloseClick" />
+        </Grid>
+    </Grid>
+</Window>
