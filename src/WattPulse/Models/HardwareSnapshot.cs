@@ -20,6 +20,7 @@ public sealed record HardwareSnapshot
     public double? BatteryLevelPercent { get; init; }
     public double? BatteryRemainingEnergyWh { get; init; }
     public double? BatteryFullChargedEnergyWh { get; init; }
+    public double? BatteryDegradationPercent { get; init; }
 
     /// <summary>
     /// Windows OS reported battery runtime in seconds (fallback when Wh sensor is unavailable).

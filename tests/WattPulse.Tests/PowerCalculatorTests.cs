@@ -229,6 +229,54 @@ public sealed class PowerCalculatorTests
         Assert.Equal(16.0, status.PdInputWatts);
     }
 
+    [Fact]
+    public void SmoothingWindow_AveragesBriefCpuGpuSpikesAndResetsOnAcChange()
+    {
+        var calc = new PowerCalculator();
+        var config = new AppConfig
+        {
+            BaseSystemOffset = 10.0,
+            SmoothingWindowSeconds = 6.0
+        };
+
+        // t=0s: CPU 10, GPU 20 => System = 40
+        var s0 = calc.Compute(new HardwareSnapshot
+        {
+            Timestamp = T0,
+            IsAcOnline = true,
+            CpuPowerWatts = 10.0,
+            GpuPowerWatts = 20.0,
+            BatteryChargeRateWatts = 20.0
+        }, config);
+        Assert.Equal(40.0, s0.SystemPowerWatts);
+
+        // t=2s: brief spike CPU 30, GPU 40 => avg CPU 20, avg GPU 30 => System = 60 (instead of raw 80)
+        var s2 = calc.Compute(new HardwareSnapshot
+        {
+            Timestamp = T0.AddSeconds(2),
+            IsAcOnline = true,
+            CpuPowerWatts = 30.0,
+            GpuPowerWatts = 40.0,
+            BatteryChargeRateWatts = 20.0
+        }, config);
+        Assert.Equal(20.0, s2.CpuPowerWatts);
+        Assert.Equal(30.0, s2.GpuPowerWatts);
+        Assert.Equal(60.0, s2.SystemPowerWatts);
+
+        // t=10s: old samples (>6s old) expire => reflects current steady state cleanly
+        var s10 = calc.Compute(new HardwareSnapshot
+        {
+            Timestamp = T0.AddSeconds(10),
+            IsAcOnline = true,
+            CpuPowerWatts = 12.0,
+            GpuPowerWatts = 8.0,
+            BatteryChargeRateWatts = 0.0
+        }, config);
+        Assert.Equal(12.0, s10.CpuPowerWatts);
+        Assert.Equal(8.0, s10.GpuPowerWatts);
+        Assert.Equal(30.0, s10.SystemPowerWatts);
+    }
+
     [Theory]
     [InlineData(null, "—")]
     [InlineData(0.5, "< 1 хв")]

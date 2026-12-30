@@ -15,38 +15,44 @@ public partial class App : Application
     private HardwareMonitorService? _hardwareService;
     private PowerCalculator? _calculator;
     private StartupService? _startupService;
-    private TrayIconService? _trayService;
+    private NativeTrayIcon? _trayIcon;
+    private TrayMenuWindow? _trayMenu;
     private OverlayWindow? _overlayWindow;
     private SettingsWindow? _settingsWindow;
     private DiagnosticsWindow? _diagnosticsWindow;
 
     private CancellationTokenSource? _pollingCts;
     private PowerStatus? _lastStatus;
+    private bool _manualDragUnlocked;
+    private bool _dischargeAlertNotified;
+    private DateTime _lastMemoryTrimUtc = DateTime.UtcNow;
     private bool _isShuttingDown;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
 
+        _configService = new ConfigService();
+        var config = _configService.LoadOrCreate();
+        LocalizationService.CurrentLanguage = config.Language;
+
         _singleInstanceMutex = new Mutex(true, SingleInstanceMutexName, out var createdNew);
         if (!createdNew)
         {
+            HotkeyParser.TryParse(config.ToggleHotkey, out var hk);
+            var hkLabel = hk.IsEnabled ? hk.DisplayText : "Alt + W";
             MessageBox.Show(
-                "WattPulse вже запущено. Перевірте іконку в системному треї або натисніть Alt + W.",
+                string.Format(LocalizationService.T("AlreadyRunning"), hkLabel),
                 "WattPulse",
                 MessageBoxButton.OK,
                 MessageBoxImage.Information);
+            _configService.Dispose();
             Shutdown();
             return;
         }
 
-        DispatcherUnhandledException += (_, args) =>
-        {
-            args.Handled = true;
-        };
+        DispatcherUnhandledException += (_, args) => args.Handled = true;
 
-        _configService = new ConfigService();
-        var config = _configService.LoadOrCreate();
         _configService.ConfigChanged += OnConfigChanged;
         _configService.StartWatching();
 
@@ -57,8 +63,7 @@ public partial class App : Application
         _overlayWindow = new OverlayWindow(config);
         _overlayWindow.PositionChanged += OnOverlayPositionChanged;
         _overlayWindow.HotkeyToggleRequested += (_, _) => ToggleOverlayVisibility();
-        _overlayWindow.ManualDragStateChanged += (_, unlocked) => _trayService?.UpdateDragUnlocked(unlocked);
-        _overlayWindow.VisibilityStateChanged += (_, visible) => _trayService?.UpdateOverlayVisibility(visible);
+        _overlayWindow.ManualDragStateChanged += (_, unlocked) => _manualDragUnlocked = unlocked;
 
         var initiallyVisible = !config.StartHidden;
         if (initiallyVisible)
@@ -70,30 +75,16 @@ public partial class App : Application
             _overlayWindow.EnsureHiddenWindowInitialized();
         }
 
-        var autostartEnabled = _startupService.IsEnabled();
-        _trayService = new TrayIconService(initiallyVisible, autostartEnabled);
-        _trayService.ToggleOverlayRequested += (_, _) => ToggleOverlayVisibility();
-        _trayService.DragUnlockToggled += (_, unlocked) =>
-        {
-            if (unlocked && !_overlayWindow.IsVisible)
-            {
-                SetOverlayVisibility(true);
-            }
+        _trayIcon = new NativeTrayIcon();
+        _trayIcon.DoubleClicked += (_, _) => ToggleOverlayVisibility();
+        _trayIcon.OpenMenuRequested += OnTrayOpenMenuRequested;
 
-            _overlayWindow.SetManualDragUnlocked(unlocked);
-        };
-        _trayService.ResetPositionRequested += (_, _) => ResetOverlayPosition();
-        _trayService.AutostartToggled += (_, enable) => ToggleAutostart(enable);
-        _trayService.SettingsRequested += (_, _) => OpenSettingsWindow();
-        _trayService.DiagnosticsRequested += (_, _) => OpenDiagnosticsWindow();
-        _trayService.ExitRequested += (_, _) => ShutdownApplication();
-
-        if (!_overlayWindow.IsHotkeyRegistered)
+        if (_overlayWindow.CurrentHotkey.IsEnabled && !_overlayWindow.IsHotkeyRegistered)
         {
-            _trayService.ShowBalloon(
-                "WattPulse",
-                "Гаряча клавіша Alt + W зайнята іншою програмою. Керуйте оверлеєм через іконку в треї.",
-                System.Windows.Forms.ToolTipIcon.Warning);
+            _trayIcon.ShowNotification(
+                LocalizationService.T("HotkeyConflictBalloonTitle"),
+                string.Format(LocalizationService.T("HotkeyConflictBalloonBody"), _overlayWindow.CurrentHotkey.DisplayText),
+                warning: true);
         }
 
         // Initialize LibreHardwareMonitor off the UI thread so the overlay renders immediately.
@@ -101,13 +92,23 @@ public partial class App : Application
 
         if (!_hardwareService.IsPawnIoInstalled && _hardwareService.InitializationError is null)
         {
-            _trayService.ShowBalloon(
-                "WattPulse — потрібний PawnIO для CPU",
-                "Для зчитування CPU Package Power встановіть підписаний драйвер PawnIO (pawnio.eu). GPU та батарея працюють одразу.",
-                System.Windows.Forms.ToolTipIcon.Info);
+            _trayIcon.ShowNotification(
+                LocalizationService.T("PawnIoBalloonTitle"),
+                LocalizationService.T("PawnIoBalloonBody"));
         }
 
         StartPollingLoop();
+
+        // Trim startup/init temporary allocations (LHM SMBios/WMI/WPF startup) after warm-up.
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(3500);
+            if (!_isShuttingDown)
+            {
+                Win32Interop.TrimProcessWorkingSet();
+                _lastMemoryTrimUtc = DateTime.UtcNow;
+            }
+        });
     }
 
     private void StartPollingLoop()
@@ -138,9 +139,28 @@ public partial class App : Application
                             }
 
                             _overlayWindow?.UpdateStatus(status, config);
-                            _trayService?.UpdateStatus(status);
+                            _trayIcon?.UpdateStatus(status);
                             _settingsWindow?.UpdateLiveStatus(status);
+
+                            if (_trayMenu is { IsVisible: true })
+                            {
+                                _trayMenu.RefreshContent(
+                                    status,
+                                    config,
+                                    _overlayWindow?.IsVisible == true,
+                                    _manualDragUnlocked,
+                                    _startupService?.IsEnabled() == true);
+                            }
+
+                            HandleDischargeAlertNotification(status, config);
                         }, DispatcherPriority.Normal, token);
+
+                        // Gentle periodic trim every 5 minutes to keep background RAM minimal.
+                        if ((DateTime.UtcNow - _lastMemoryTrimUtc).TotalMinutes >= 5.0)
+                        {
+                            Win32Interop.TrimProcessWorkingSet();
+                            _lastMemoryTrimUtc = DateTime.UtcNow;
+                        }
                     }
                 }
                 catch (OperationCanceledException)
@@ -149,7 +169,7 @@ public partial class App : Application
                 }
                 catch
                 {
-                    // Keep monitoring resilient across transient WMI/sensor errors.
+                    // Keep monitoring resilient across transient sensor/WMI errors.
                 }
 
                 var intervalSec = _configService?.Current.RefreshIntervalSeconds ?? 2.0;
@@ -165,6 +185,101 @@ public partial class App : Application
         }, token);
     }
 
+    private void HandleDischargeAlertNotification(PowerStatus status, AppConfig config)
+    {
+        if (status.IsDischargeAlertActive)
+        {
+            if (!_dischargeAlertNotified && config.NotifyOnDischargeAlert)
+            {
+                _dischargeAlertNotified = true;
+                var eta = PowerCalculator.FormatTimeRemaining(status.EstimatedTimeToEmpty, config.Language);
+                _trayIcon?.ShowNotification(
+                    LocalizationService.T("DischargeAlertBalloonTitle"),
+                    string.Format(LocalizationService.T("DischargeAlertBalloonBody"), $"{config.PdLimitWatts:0}", eta),
+                    warning: true);
+            }
+        }
+        else
+        {
+            _dischargeAlertNotified = false;
+        }
+    }
+
+    private void OnTrayOpenMenuRequested(object? sender, Win32Interop.POINT cursorPx)
+    {
+        if (_configService is null || _overlayWindow is null || _startupService is null)
+        {
+            return;
+        }
+
+        if (_trayMenu is null)
+        {
+            _trayMenu = new TrayMenuWindow();
+            _trayMenu.OverlayVisibilityToggled += (_, visible) => SetOverlayVisibility(visible);
+            _trayMenu.DragUnlockedToggled += (_, unlocked) =>
+            {
+                _manualDragUnlocked = unlocked;
+                if (unlocked && !_overlayWindow.IsVisible)
+                {
+                    SetOverlayVisibility(true);
+                }
+
+                _overlayWindow.SetManualDragUnlocked(unlocked);
+            };
+            _trayMenu.AutostartToggled += (_, enable) => ToggleAutostart(enable);
+            _trayMenu.PdLimitPresetSelected += (_, pdLimit) => UpdateQuickPdLimit(pdLimit);
+            _trayMenu.LanguageSelected += (_, lang) => UpdateQuickLanguage(lang);
+            _trayMenu.ResetPositionRequested += (_, _) => ResetOverlayPosition();
+            _trayMenu.SettingsRequested += (_, _) => OpenSettingsWindow();
+            _trayMenu.DiagnosticsRequested += (_, _) => OpenDiagnosticsWindow();
+            _trayMenu.ExitRequested += (_, _) => ShutdownApplication();
+        }
+
+        if (_trayMenu.IsVisible)
+        {
+            _trayMenu.Hide();
+            return;
+        }
+
+        // If clicking the tray icon itself caused the flyout to deactivate milliseconds ago, treat as a close toggle.
+        if ((DateTime.UtcNow - _trayMenu.LastDeactivatedUtc).TotalMilliseconds < 250)
+        {
+            return;
+        }
+
+        _trayMenu.ShowAtCursor(
+            cursorPx,
+            _lastStatus,
+            _configService.Current,
+            _overlayWindow.IsVisible,
+            _manualDragUnlocked,
+            _startupService.IsEnabled());
+    }
+
+    private void UpdateQuickPdLimit(double pdLimit)
+    {
+        if (_configService is null)
+        {
+            return;
+        }
+
+        var cfg = _configService.Current.Normalize();
+        cfg.PdLimitWatts = pdLimit;
+        _configService.Save(cfg);
+    }
+
+    private void UpdateQuickLanguage(string lang)
+    {
+        if (_configService is null)
+        {
+            return;
+        }
+
+        var cfg = _configService.Current.Normalize();
+        cfg.Language = lang;
+        _configService.Save(cfg);
+    }
+
     private void OnConfigChanged(object? sender, AppConfig updatedConfig)
     {
         Dispatcher.InvokeAsync(() =>
@@ -174,10 +289,38 @@ public partial class App : Application
                 return;
             }
 
-            _overlayWindow?.ApplyConfig(updatedConfig);
+            LocalizationService.CurrentLanguage = updatedConfig.Language;
+
+            if (_overlayWindow is not null)
+            {
+                if (!string.Equals(_overlayWindow.CurrentHotkey.ConfigString, updatedConfig.ToggleHotkey, StringComparison.OrdinalIgnoreCase))
+                {
+                    _overlayWindow.ApplyHotkey(updatedConfig.ToggleHotkey);
+                }
+
+                _overlayWindow.ApplyConfig(updatedConfig);
+                if (_lastStatus is not null)
+                {
+                    _overlayWindow.UpdateStatus(_lastStatus, updatedConfig);
+                }
+            }
+
+            _settingsWindow?.ApplyLocalizedStrings();
+            _diagnosticsWindow?.ApplyLocalizedStrings();
+
             if (_lastStatus is not null)
             {
-                _overlayWindow?.UpdateStatus(_lastStatus, updatedConfig);
+                _trayIcon?.UpdateStatus(_lastStatus);
+            }
+
+            if (_trayMenu is { IsVisible: true } && _startupService is not null)
+            {
+                _trayMenu.RefreshContent(
+                    _lastStatus,
+                    updatedConfig,
+                    _overlayWindow?.IsVisible == true,
+                    _manualDragUnlocked,
+                    _startupService.IsEnabled());
             }
         });
     }
@@ -220,8 +363,6 @@ public partial class App : Application
         {
             _overlayWindow.HideOverlay();
         }
-
-        _trayService?.UpdateOverlayVisibility(visible);
     }
 
     private void ResetOverlayPosition()
@@ -252,18 +393,27 @@ public partial class App : Application
 
         var (success, error) = _startupService.SetEnabled(enable);
         var actualState = _startupService.IsEnabled();
-        _trayService?.UpdateAutostartState(actualState);
         _settingsWindow?.UpdateAutostartCheckbox(actualState);
+
+        if (_trayMenu is { IsVisible: true } && _configService is not null)
+        {
+            _trayMenu.RefreshContent(
+                _lastStatus,
+                _configService.Current,
+                _overlayWindow?.IsVisible == true,
+                _manualDragUnlocked,
+                actualState);
+        }
 
         if (!success && !string.IsNullOrWhiteSpace(error))
         {
-            MessageBox.Show(error, "WattPulse — Автозапуск", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(error, LocalizationService.T("AutostartTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
     private void OpenSettingsWindow()
     {
-        if (_configService is null || _startupService is null)
+        if (_configService is null || _startupService is null || _overlayWindow is null)
         {
             return;
         }
@@ -278,8 +428,13 @@ public partial class App : Application
             _configService,
             _startupService,
             _lastStatus,
-            autostartChanged: enabled => _trayService?.UpdateAutostartState(enabled));
-        _settingsWindow.Closed += (_, _) => _settingsWindow = null;
+            applyHotkeyCallback: hk => _overlayWindow.ApplyHotkey(hk),
+            autostartChanged: _ => { });
+        _settingsWindow.Closed += (_, _) =>
+        {
+            _settingsWindow = null;
+            ScheduleMemoryTrim();
+        };
         _settingsWindow.Show();
         _settingsWindow.Activate();
     }
@@ -300,10 +455,27 @@ public partial class App : Application
         _diagnosticsWindow = new DiagnosticsWindow(
             _hardwareService,
             _configService.ConfigFilePath,
-            _overlayWindow.IsHotkeyRegistered);
-        _diagnosticsWindow.Closed += (_, _) => _diagnosticsWindow = null;
+            hotkeyInfoProvider: () => (_overlayWindow.CurrentHotkey, _overlayWindow.IsHotkeyRegistered));
+        _diagnosticsWindow.Closed += (_, _) =>
+        {
+            _diagnosticsWindow = null;
+            ScheduleMemoryTrim();
+        };
         _diagnosticsWindow.Show();
         _diagnosticsWindow.Activate();
+    }
+
+    private void ScheduleMemoryTrim()
+    {
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(500);
+            if (!_isShuttingDown)
+            {
+                Win32Interop.TrimProcessWorkingSet();
+                _lastMemoryTrimUtc = DateTime.UtcNow;
+            }
+        });
     }
 
     private void ShutdownApplication()
@@ -321,10 +493,11 @@ public partial class App : Application
 
         _settingsWindow?.Close();
         _diagnosticsWindow?.Close();
+        _trayMenu?.Close();
         _overlayWindow?.CloseForShutdown();
 
-        _trayService?.Dispose();
-        _trayService = null;
+        _trayIcon?.Dispose();
+        _trayIcon = null;
 
         _configService?.Dispose();
         _configService = null;
@@ -353,7 +526,7 @@ public partial class App : Application
         {
             _isShuttingDown = true;
             _pollingCts?.Cancel();
-            _trayService?.Dispose();
+            _trayIcon?.Dispose();
             _configService?.Dispose();
             _hardwareService?.Dispose();
             _singleInstanceMutex?.Dispose();

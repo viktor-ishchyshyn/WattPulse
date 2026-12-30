@@ -27,6 +27,10 @@ public sealed class ConfigAndStartupTests : IDisposable
 
         initial.BaseSystemOffset = 12.5;
         initial.RefreshIntervalSeconds = 1.5;
+        initial.SmoothingWindowSeconds = 8.0;
+        initial.Language = "en";
+        initial.ToggleHotkey = "Ctrl+Shift+W";
+        initial.OverlayScale = "Large";
         initial.OverlayLeft = 1420;
         initial.OverlayTop = 24;
         service.Save(initial);
@@ -36,6 +40,10 @@ public sealed class ConfigAndStartupTests : IDisposable
 
         Assert.Equal(12.5, reloaded.BaseSystemOffset);
         Assert.Equal(1.5, reloaded.RefreshIntervalSeconds);
+        Assert.Equal(8.0, reloaded.SmoothingWindowSeconds);
+        Assert.Equal("en", reloaded.Language);
+        Assert.Equal("Ctrl+Shift+W", reloaded.ToggleHotkey);
+        Assert.Equal("Large", reloaded.OverlayScale);
         Assert.Equal(1420, reloaded.OverlayLeft);
         Assert.Equal(24, reloaded.OverlayTop);
     }

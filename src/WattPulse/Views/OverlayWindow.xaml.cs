@@ -13,9 +13,11 @@ namespace WattPulse.Views;
 public partial class OverlayWindow : Window
 {
     private const int HotkeyId = 0x5750; // "WP"
+    private const double EdgeSnapDistance = 14.0;
 
-    private static readonly SolidColorBrush NormalBorderBrush = CreateFrozenBrush(Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF));
+    private static readonly SolidColorBrush NormalBorderBrush = CreateFrozenBrush(Color.FromArgb(0x36, 0xFF, 0xFF, 0xFF));
     private static readonly SolidColorBrush DragBorderBrush = CreateFrozenBrush(Color.FromRgb(0x38, 0xBD, 0xF8));
+    private static readonly SolidColorBrush DragHaloBrush = CreateFrozenBrush(Color.FromArgb(0x55, 0x38, 0xBD, 0xF8));
     private static readonly SolidColorBrush AlertBorderBrush = CreateFrozenBrush(Color.FromRgb(0xEF, 0x44, 0x44));
 
     private static readonly SolidColorBrush PdNormalBrush = CreateFrozenBrush(Color.FromRgb(0xF8, 0xFA, 0xFC));
@@ -30,6 +32,8 @@ public partial class OverlayWindow : Window
     private HwndSource? _hwndSource;
     private IntPtr _hwnd;
     private AppConfig _config;
+    private HotkeyBinding _hotkeyBinding;
+    private PowerStatus? _lastStatus;
 
     private bool _isInteractive;
     private bool _manualDragUnlocked;
@@ -39,6 +43,7 @@ public partial class OverlayWindow : Window
     private bool _positionInitialized;
 
     public bool IsHotkeyRegistered { get; private set; }
+    public HotkeyBinding CurrentHotkey => _hotkeyBinding;
 
     public event EventHandler<(double Left, double Top)>? PositionChanged;
     public event EventHandler? HotkeyToggleRequested;
@@ -49,12 +54,14 @@ public partial class OverlayWindow : Window
     {
         InitializeComponent();
         _config = initialConfig.Normalize();
+        HotkeyParser.TryParse(_config.ToggleHotkey, out _hotkeyBinding);
 
         ApplyConfig(_config);
+        ApplyLocalizedLabels();
 
         _interactionTimer = new DispatcherTimer(DispatcherPriority.Input)
         {
-            Interval = TimeSpan.FromMilliseconds(60)
+            Interval = TimeSpan.FromMilliseconds(65)
         };
         _interactionTimer.Tick += OnInteractionTimerTick;
 
@@ -116,40 +123,90 @@ public partial class OverlayWindow : Window
         UpdateInteractiveState();
     }
 
+    public bool ApplyHotkey(string hotkeyConfigString)
+    {
+        HotkeyParser.TryParse(HotkeyParser.NormalizeConfigString(hotkeyConfigString), out var nextBinding);
+
+        if (_hwnd == IntPtr.Zero)
+        {
+            _hotkeyBinding = nextBinding;
+            return !nextBinding.IsEnabled;
+        }
+
+        if (IsHotkeyRegistered)
+        {
+            Win32Interop.UnregisterGlobalHotkey(_hwnd, HotkeyId);
+            IsHotkeyRegistered = false;
+        }
+
+        _hotkeyBinding = nextBinding;
+
+        if (!nextBinding.IsEnabled)
+        {
+            return true;
+        }
+
+        IsHotkeyRegistered = Win32Interop.RegisterGlobalHotkey(_hwnd, HotkeyId, nextBinding);
+        return IsHotkeyRegistered;
+    }
+
     public void ApplyConfig(AppConfig config)
     {
         _config = config.Normalize();
 
         var alpha = (byte)Math.Round(_config.OverlayOpacity * 255.0);
-        CardBorder.Background = new SolidColorBrush(Color.FromArgb(alpha, 0x0E, 0x15, 0x22));
+        var bgBrush = new SolidColorBrush(Color.FromArgb(alpha, 0x0C, 0x13, 0x22));
+        bgBrush.Freeze();
+        CardBorder.Background = bgBrush;
+
+        var scale = _config.GetScaleFactor();
+        OverlayScaleTransform.ScaleX = scale;
+        OverlayScaleTransform.ScaleY = scale;
+
         BreakdownText.Visibility = _config.ShowComponentBreakdown ? Visibility.Visible : Visibility.Collapsed;
+        ApplyLocalizedLabels();
+
+        if (_lastStatus is not null)
+        {
+            UpdateStatus(_lastStatus, _config);
+        }
+    }
+
+    public void ApplyLocalizedLabels()
+    {
+        PdLabelText.Text = LocalizationService.T("HudInputPd");
+        SystemLabelText.Text = LocalizationService.T("HudSystem");
+        BatteryLabelText.Text = LocalizationService.T("HudBattery");
+        SensorHintText.Text = "⚠ " + LocalizationService.T("HudPawnIoHint");
+        DragHintText.Text = _manualDragUnlocked
+            ? LocalizationService.T("HudDragHintManual")
+            : LocalizationService.T("HudDragHintAlt");
     }
 
     public void ResetToDefaultPosition()
     {
         UpdateLayout();
         var workArea = SystemParameters.WorkArea;
-        var width = ActualWidth > 0 ? ActualWidth : 220;
-        Left = Math.Max(workArea.Left + 12, workArea.Right - width - 20);
-        Top = workArea.Top + 20;
+        var width = ActualWidth > 0 ? ActualWidth : 216;
+        Left = Math.Max(workArea.Left + 12, workArea.Right - width - 18);
+        Top = workArea.Top + 18;
         _positionInitialized = true;
     }
 
     public void UpdateStatus(PowerStatus status, AppConfig config)
     {
+        _lastStatus = status;
         _config = config.Normalize();
 
         // Line 1: PD / Charger Input
         if (status.IsAcOnline)
         {
-            PdLabelText.Text = "Вхід (PD):";
             PdValueText.Text = $"~{status.PdInputWatts:0} W";
             PdValueText.Foreground = status.IsNearPdLimit ? PdNearLimitBrush : PdNormalBrush;
         }
         else
         {
-            PdLabelText.Text = "Вхід (PD):";
-            PdValueText.Text = "0 W (АКБ)";
+            PdValueText.Text = LocalizationService.T("HudBatteryOnly");
             PdValueText.Foreground = PdOfflineBrush;
         }
 
@@ -159,14 +216,13 @@ public partial class OverlayWindow : Window
         if (_config.ShowComponentBreakdown)
         {
             BreakdownText.Visibility = Visibility.Visible;
+            var cpuPart = status.IsCpuSensorAvailable ? $"CPU {status.CpuPowerWatts:0}" : "CPU —";
             if (status.IsUsingBatteryMeasurementForSystem)
             {
-                var cpuPart = status.IsCpuSensorAvailable ? $"CPU {status.CpuPowerWatts:0}" : "CPU —";
-                BreakdownText.Text = $"{cpuPart} • GPU {status.GpuPowerWatts:0} • за АКБ";
+                BreakdownText.Text = $"{cpuPart} • GPU {status.GpuPowerWatts:0} • {LocalizationService.T("HudBreakdownBatterySource")}";
             }
             else
             {
-                var cpuPart = status.IsCpuSensorAvailable ? $"CPU {status.CpuPowerWatts:0}" : "CPU —";
                 BreakdownText.Text = $"{cpuPart} + GPU {status.GpuPowerWatts:0} + {status.ConfiguredOffsetWatts:0} W";
             }
         }
@@ -199,7 +255,7 @@ public partial class OverlayWindow : Window
         // Sustained hybrid discharge alert (>3 W while plugged in for >= 15 s)
         SetAlertVisualState(status.IsDischargeAlertActive, status.EstimatedTimeToEmpty);
 
-        // Show subtle hint if CPU RAPL sensor is unavailable (e.g. PawnIO not yet installed)
+        // Show subtle hint if CPU RAPL sensor is unavailable (e.g. PawnIO not installed)
         SensorHintBanner.Visibility = !status.IsCpuSensorAvailable && !status.IsUsingBatteryMeasurementForSystem
             ? Visibility.Visible
             : Visibility.Collapsed;
@@ -218,7 +274,7 @@ public partial class OverlayWindow : Window
 
         if (_hwnd != IntPtr.Zero && IsHotkeyRegistered)
         {
-            Win32Interop.UnregisterToggleHotkey(_hwnd, HotkeyId);
+            Win32Interop.UnregisterGlobalHotkey(_hwnd, HotkeyId);
             IsHotkeyRegistered = false;
         }
 
@@ -235,7 +291,6 @@ public partial class OverlayWindow : Window
     {
         if (!_allowClose)
         {
-            // Prevent Alt+F4 from killing the tray utility unintentionally.
             e.Cancel = true;
             HideOverlay();
             return;
@@ -260,7 +315,11 @@ public partial class OverlayWindow : Window
         _hwndSource = HwndSource.FromHwnd(_hwnd);
         _hwndSource?.AddHook(WndProc);
 
-        IsHotkeyRegistered = Win32Interop.RegisterToggleHotkey(_hwnd, HotkeyId);
+        if (_hotkeyBinding.IsEnabled)
+        {
+            IsHotkeyRegistered = Win32Interop.RegisterGlobalHotkey(_hwnd, HotkeyId, _hotkeyBinding);
+        }
+
         Win32Interop.ApplyOverlayWindowStyles(_hwnd, clickThrough: true);
     }
 
@@ -290,21 +349,34 @@ public partial class OverlayWindow : Window
         ResetToDefaultPosition();
     }
 
-    private void ClampToVirtualScreen()
+    private void ClampToVirtualScreen(bool snapToEdges = false)
     {
         var vLeft = SystemParameters.VirtualScreenLeft;
         var vTop = SystemParameters.VirtualScreenTop;
         var vWidth = SystemParameters.VirtualScreenWidth;
         var vHeight = SystemParameters.VirtualScreenHeight;
 
-        var width = ActualWidth > 0 ? ActualWidth : 220;
-        var height = ActualHeight > 0 ? ActualHeight : 110;
+        var width = ActualWidth > 0 ? ActualWidth : 216;
+        var height = ActualHeight > 0 ? ActualHeight : 108;
 
         var maxLeft = Math.Max(vLeft, vLeft + vWidth - width);
         var maxTop = Math.Max(vTop, vTop + vHeight - height);
 
-        Left = Math.Clamp(Left, vLeft, maxLeft);
-        Top = Math.Clamp(Top, vTop, maxTop);
+        var clampedLeft = Math.Clamp(Left, vLeft, maxLeft);
+        var clampedTop = Math.Clamp(Top, vTop, maxTop);
+
+        if (snapToEdges && _config.SnapToScreenEdges)
+        {
+            var work = SystemParameters.WorkArea;
+            if (Math.Abs(clampedLeft - work.Left) <= EdgeSnapDistance) clampedLeft = work.Left + 6;
+            else if (Math.Abs((clampedLeft + width) - work.Right) <= EdgeSnapDistance) clampedLeft = work.Right - width - 6;
+
+            if (Math.Abs(clampedTop - work.Top) <= EdgeSnapDistance) clampedTop = work.Top + 6;
+            else if (Math.Abs((clampedTop + height) - work.Bottom) <= EdgeSnapDistance) clampedTop = work.Bottom - height - 6;
+        }
+
+        Left = clampedLeft;
+        Top = clampedTop;
     }
 
     private void OnInteractionTimerTick(object? sender, EventArgs e)
@@ -319,8 +391,8 @@ public partial class OverlayWindow : Window
 
     private void UpdateInteractiveState()
     {
-        // Alt alone (without W, so Alt+W hotkey doesn't flash drag state) + cursor over card enables dragging.
-        var altHeld = Win32Interop.IsKeyDown(Win32Interop.VK_MENU) && !Win32Interop.IsKeyDown((int)Win32Interop.VK_W);
+        var hotkeyKeyPressed = _hotkeyBinding.IsEnabled && Win32Interop.IsKeyDown((int)_hotkeyBinding.VirtualKey);
+        var altHeld = Win32Interop.IsKeyDown(Win32Interop.VK_MENU) && !hotkeyKeyPressed;
         var cursorOver = _hwnd != IntPtr.Zero && Win32Interop.IsCursorOverWindow(_hwnd);
         var shouldBeInteractive = _manualDragUnlocked || _isDragging || (altHeld && cursorOver);
 
@@ -344,8 +416,8 @@ public partial class OverlayWindow : Window
         Cursor = interactive ? Cursors.SizeAll : Cursors.Arrow;
         DragHintText.Visibility = interactive ? Visibility.Visible : Visibility.Collapsed;
         DragHintText.Text = _manualDragUnlocked
-            ? "Перетягніть • ПКМ — зафіксувати"
-            : "Перетягніть оверлей";
+            ? LocalizationService.T("HudDragHintManual")
+            : LocalizationService.T("HudDragHintAlt");
 
         UpdateBorderAppearance();
     }
@@ -354,10 +426,10 @@ public partial class OverlayWindow : Window
     {
         if (alertActive)
         {
-            var etaText = PowerCalculator.FormatTimeRemaining(timeRemaining);
+            var etaText = PowerCalculator.FormatTimeRemaining(timeRemaining, LocalizationService.CurrentLanguage);
             AlertBannerText.Text = timeRemaining is not null
-                ? $"⚠ Розряд на PD • {etaText}"
-                : "⚠ Розряд на живленні PD";
+                ? "⚠ " + string.Format(LocalizationService.T("HudAlertWithEta"), etaText)
+                : "⚠ " + LocalizationService.T("HudAlertNoEta");
             AlertBanner.Visibility = Visibility.Visible;
         }
         else
@@ -374,16 +446,14 @@ public partial class OverlayWindow : Window
 
     private void UpdateBorderAppearance()
     {
-        CardGlowEffect.BeginAnimation(System.Windows.Media.Effects.DropShadowEffect.OpacityProperty, null);
+        OuterHaloBorder.BeginAnimation(OpacityProperty, null);
+        OuterHaloBorder.Opacity = 1.0;
 
         if (_isInteractive)
         {
             CardBorder.BorderBrush = DragBorderBrush;
             CardBorder.BorderThickness = new Thickness(1.6);
-            CardGlowEffect.Color = Color.FromRgb(0x38, 0xBD, 0xF8);
-            CardGlowEffect.BlurRadius = 14;
-            CardGlowEffect.ShadowDepth = 0;
-            CardGlowEffect.Opacity = 0.55;
+            OuterHaloBorder.BorderBrush = DragHaloBrush;
             return;
         }
 
@@ -391,25 +461,24 @@ public partial class OverlayWindow : Window
         {
             CardBorder.BorderBrush = AlertBorderBrush;
             CardBorder.BorderThickness = new Thickness(2.0);
-            CardGlowEffect.Color = Color.FromRgb(0xEF, 0x44, 0x44);
-            CardGlowEffect.BlurRadius = 18;
-            CardGlowEffect.ShadowDepth = 0;
 
-            var pulse = new DoubleAnimation(0.35, 0.90, TimeSpan.FromMilliseconds(900))
+            var alertHalo = new SolidColorBrush(Color.FromArgb(0x99, 0xEF, 0x44, 0x44));
+            alertHalo.Freeze();
+            OuterHaloBorder.BorderBrush = alertHalo;
+
+            // Lightweight vector border pulse (no software Gaussian blur bitmap allocations).
+            var pulse = new DoubleAnimation(0.55, 1.0, TimeSpan.FromMilliseconds(850))
             {
                 AutoReverse = true,
                 RepeatBehavior = RepeatBehavior.Forever
             };
-            CardGlowEffect.BeginAnimation(System.Windows.Media.Effects.DropShadowEffect.OpacityProperty, pulse);
+            OuterHaloBorder.BeginAnimation(OpacityProperty, pulse);
             return;
         }
 
         CardBorder.BorderBrush = NormalBorderBrush;
         CardBorder.BorderThickness = new Thickness(1.2);
-        CardGlowEffect.Color = Colors.Black;
-        CardGlowEffect.BlurRadius = 12;
-        CardGlowEffect.ShadowDepth = 2;
-        CardGlowEffect.Opacity = 0.45;
+        OuterHaloBorder.BorderBrush = Brushes.Transparent;
     }
 
     private void OnCardMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -423,7 +492,7 @@ public partial class OverlayWindow : Window
         try
         {
             DragMove();
-            ClampToVirtualScreen();
+            ClampToVirtualScreen(snapToEdges: true);
             PositionChanged?.Invoke(this, (Left, Top));
         }
         catch

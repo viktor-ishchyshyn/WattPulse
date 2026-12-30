@@ -18,7 +18,7 @@ public sealed record PowerStatus
     public double PdInputWatts { get; init; }
 
     /// <summary>
-    /// Total laptop consumption (W): CPU + GPU + BaseSystemOffset on AC, or EC-measured discharge rate on battery.
+    /// Total laptop consumption (W): smoothed CPU + GPU + BaseSystemOffset on AC, or EC-measured discharge rate on battery.
     /// </summary>
     public double SystemPowerWatts { get; init; }
 
@@ -39,6 +39,9 @@ public sealed record PowerStatus
     public double? ImpliedOffsetOnBatteryWatts { get; init; }
 
     public double? BatteryLevelPercent { get; init; }
+    public double? BatteryRemainingEnergyWh { get; init; }
+    public double? BatteryFullChargedEnergyWh { get; init; }
+    public double? BatteryDegradationPercent { get; init; }
 
     public double PdLimitWatts { get; init; }
     public bool IsNearPdLimit { get; init; }

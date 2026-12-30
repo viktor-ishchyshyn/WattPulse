@@ -15,7 +15,14 @@ public sealed record SensorDiagnosticEntry(
 public sealed class HardwareMonitorService : IDisposable
 {
     private readonly object _sync = new();
+    private readonly List<IHardware> _cpuHardware = new();
+    private readonly List<IHardware> _discreteGpuHardware = new();
+    private readonly List<IHardware> _batteryHardware = new();
+
     private Computer? _computer;
+    private ISensor? _cachedCpuPackageSensor;
+    private string? _cachedCpuSource;
+    private readonly List<(ISensor Sensor, string Source)> _cachedGpuPowerSensors = new();
     private bool _disposed;
 
     public bool IsPawnIoInstalled { get; private set; }
@@ -50,19 +57,40 @@ public sealed class HardwareMonitorService : IDisposable
                 };
 
                 _computer.Open();
-                // Prime RAPL energy counters so the very first UI Sample() already has a valid delta.
+
+                _cpuHardware.Clear();
+                _discreteGpuHardware.Clear();
+                _batteryHardware.Clear();
+                _cachedCpuPackageSensor = null;
+                _cachedCpuSource = null;
+                _cachedGpuPowerSensors.Clear();
+
                 foreach (var hw in _computer.Hardware)
                 {
-                    try
+                    // Disable per-sensor history buffers in LHM to drastically lower RAM consumption.
+                    DisableSensorHistoryRecursive(hw);
+
+                    switch (hw.HardwareType)
                     {
-                        UpdateHardwareRecursive(hw);
-                    }
-                    catch
-                    {
-                        // Ignore transient errors during warm-up.
+                        case HardwareType.Cpu:
+                            _cpuHardware.Add(hw);
+                            TryUpdateRecursive(hw);
+                            break;
+
+                        case HardwareType.GpuNvidia:
+                        case HardwareType.GpuAmd:
+                            _discreteGpuHardware.Add(hw);
+                            TryUpdateRecursive(hw);
+                            break;
+
+                        case HardwareType.Battery:
+                            _batteryHardware.Add(hw);
+                            TryUpdateRecursive(hw);
+                            break;
                     }
                 }
 
+                CachePrimaryPowerSensors();
                 InitializationError = null;
             }
             catch (Exception ex)
@@ -88,58 +116,78 @@ public sealed class HardwareMonitorService : IDisposable
         double? batteryLevelPct = null;
         double? remainingWh = null;
         double? fullChargedWh = null;
+        double? degradationPct = null;
         int? batteryRemainingSec = null;
 
         lock (_sync)
         {
             if (!_disposed && _computer is not null)
             {
-                foreach (var hardware in _computer.Hardware)
+                // 1. Update ONLY CPU nodes and read cached Package Power sensor (zero LINQ allocation).
+                for (int i = 0; i < _cpuHardware.Count; i++)
                 {
-                    try
-                    {
-                        UpdateHardwareRecursive(hardware);
-                    }
-                    catch
-                    {
-                        // Ignore transient driver/sensor read failures for individual devices.
-                        continue;
-                    }
+                    TryUpdateRecursive(_cpuHardware[i]);
+                }
 
-                    switch (hardware.HardwareType)
+                if (_cachedCpuPackageSensor is not null)
+                {
+                    if (_cachedCpuPackageSensor.Value is { } v && float.IsFinite(v))
                     {
-                        case HardwareType.Cpu:
-                            ExtractCpuPower(hardware, ref cpuPowerW, ref cpuSource);
-                            break;
-
-                        case HardwareType.GpuNvidia:
-                        case HardwareType.GpuAmd:
-                            ExtractDiscreteGpuPower(hardware, ref gpuPowerW, ref gpuSource);
-                            break;
-
-                        case HardwareType.Battery:
-                            ExtractBatterySensors(
-                                hardware,
-                                ref batteryChargeW,
-                                ref batteryDischargeW,
-                                ref batteryLevelPct,
-                                ref remainingWh,
-                                ref fullChargedWh,
-                                ref batteryRemainingSec);
-                            break;
+                        cpuPowerW = Math.Max(0.0, v);
+                        cpuSource = _cachedCpuSource;
                     }
+                }
+                else
+                {
+                    for (int i = 0; i < _cpuHardware.Count; i++)
+                    {
+                        ExtractCpuPowerFallback(_cpuHardware[i], ref cpuPowerW, ref cpuSource);
+                    }
+                }
+
+                // 2. Update ONLY discrete GPU nodes (skip Intel iGPU — already included in Intel CPU Package).
+                for (int i = 0; i < _discreteGpuHardware.Count; i++)
+                {
+                    TryUpdateRecursive(_discreteGpuHardware[i]);
+                }
+
+                if (_cachedGpuPowerSensors.Count > 0)
+                {
+                    for (int i = 0; i < _cachedGpuPowerSensors.Count; i++)
+                    {
+                        var (sensor, source) = _cachedGpuPowerSensors[i];
+                        if (sensor.Value is { } v && float.IsFinite(v))
+                        {
+                            gpuPowerW = (gpuPowerW ?? 0.0) + Math.Max(0.0, v);
+                            gpuSource = string.IsNullOrEmpty(gpuSource) ? source : $"{gpuSource}; {source}";
+                        }
+                    }
+                }
+
+                // 3. Update Battery nodes and extract EC rates + remaining capacity.
+                for (int i = 0; i < _batteryHardware.Count; i++)
+                {
+                    var bat = _batteryHardware[i];
+                    TryUpdateRecursive(bat);
+                    ExtractBatterySensors(
+                        bat,
+                        ref batteryChargeW,
+                        ref batteryDischargeW,
+                        ref batteryLevelPct,
+                        ref remainingWh,
+                        ref fullChargedWh,
+                        ref degradationPct,
+                        ref batteryRemainingSec);
                 }
             }
         }
 
-        // Without PawnIO (or Administrator privileges), LHM 0.9.6 exposes Intel RAPL sensors with 0 W.
-        // Treat a zero reading under missing PawnIO/Admin as unavailable so the UI doesn't silently under-report CPU.
+        // Without PawnIO (or Admin), LHM 0.9.6 exposes Intel RAPL sensors with 0 W.
         if (cpuPowerW is <= 0.01 && (!IsPawnIoInstalled || !IsAdministrator))
         {
             cpuPowerW = null;
         }
 
-        // Fall back to Windows OS battery percentage / runtime if LHM didn't provide them.
         batteryLevelPct ??= powerInfo.BatteryLifePercent;
         var effectiveRunTimeSec = batteryRemainingSec ?? powerInfo.BatteryLifeTimeSeconds;
 
@@ -156,13 +204,14 @@ public sealed class HardwareMonitorService : IDisposable
             BatteryLevelPercent = batteryLevelPct,
             BatteryRemainingEnergyWh = remainingWh,
             BatteryFullChargedEnergyWh = fullChargedWh,
+            BatteryDegradationPercent = degradationPct,
             WindowsEstimatedRunTimeSeconds = effectiveRunTimeSec
         };
     }
 
     public IReadOnlyList<SensorDiagnosticEntry> GetDiagnostics()
     {
-        var entries = new List<SensorDiagnosticEntry>();
+        var entries = new List<SensorDiagnosticEntry>(48);
 
         lock (_sync)
         {
@@ -177,7 +226,8 @@ public sealed class HardwareMonitorService : IDisposable
             {
                 try
                 {
-                    UpdateHardwareRecursive(hardware);
+                    TryUpdateRecursive(hardware);
+                    DisableSensorHistoryRecursive(hardware);
                     CollectDiagnosticsRecursive(hardware, entries);
                 }
                 catch
@@ -190,94 +240,71 @@ public sealed class HardwareMonitorService : IDisposable
         return entries;
     }
 
-    private void ProbePawnIo()
+    private void CachePrimaryPowerSensors()
     {
-        try
+        foreach (var cpu in _cpuHardware)
         {
-            IsPawnIoInstalled = PawnIo.IsInstalled;
-            PawnIoVersion = IsPawnIoInstalled ? PawnIo.Version : null;
-        }
-        catch
-        {
-            IsPawnIoInstalled = false;
-            PawnIoVersion = null;
-        }
-    }
-
-    private static void UpdateHardwareRecursive(IHardware hardware)
-    {
-        hardware.Update();
-        foreach (var sub in hardware.SubHardware)
-        {
-            UpdateHardwareRecursive(sub);
-        }
-    }
-
-    private static IEnumerable<ISensor> EnumerateSensorsRecursive(IHardware hardware)
-    {
-        foreach (var sensor in hardware.Sensors)
-        {
-            yield return sensor;
-        }
-
-        foreach (var sub in hardware.SubHardware)
-        {
-            foreach (var subSensor in EnumerateSensorsRecursive(sub))
+            var chosen = PickPreferredPowerSensor(cpu, isCpu: true);
+            if (chosen is not null)
             {
-                yield return subSensor;
+                _cachedCpuPackageSensor = chosen;
+                _cachedCpuSource = $"{cpu.Name} / {chosen.Name}";
+                break;
+            }
+        }
+
+        foreach (var gpu in _discreteGpuHardware)
+        {
+            var chosen = PickPreferredPowerSensor(gpu, isCpu: false);
+            if (chosen is not null)
+            {
+                _cachedGpuPowerSensors.Add((chosen, $"{gpu.Name} / {chosen.Name}"));
             }
         }
     }
 
-    private static void ExtractCpuPower(IHardware hardware, ref double? cpuPowerW, ref string? cpuSource)
+    private static ISensor? PickPreferredPowerSensor(IHardware hardware, bool isCpu)
     {
-        var powerSensors = EnumerateSensorsRecursive(hardware)
-            .Where(s => s.SensorType == SensorType.Power && s.Value is { } v && float.IsFinite(v))
-            .ToList();
+        ISensor? best = null;
+        int bestPriority = int.MaxValue;
 
-        if (powerSensors.Count == 0)
+        foreach (var sensor in EnumerateSensorsRecursive(hardware))
         {
-            return;
+            if (sensor.SensorType != SensorType.Power)
+            {
+                continue;
+            }
+
+            var name = sensor.Name ?? string.Empty;
+            int priority = isCpu
+                ? (name.Equals("CPU Package", StringComparison.OrdinalIgnoreCase) ? 0
+                    : name.Equals("Package", StringComparison.OrdinalIgnoreCase) ? 1
+                    : name.Contains("Package", StringComparison.OrdinalIgnoreCase) ? 2
+                    : name.Contains("CPU Cores", StringComparison.OrdinalIgnoreCase) ? 3 : 4)
+                : (name.Equals("GPU Package", StringComparison.OrdinalIgnoreCase) ? 0
+                    : name.Equals("GPU Power", StringComparison.OrdinalIgnoreCase) ? 1
+                    : name.Contains("Package", StringComparison.OrdinalIgnoreCase) ? 2
+                    : name.Contains("Total", StringComparison.OrdinalIgnoreCase) ? 3
+                    : name.Contains("Core", StringComparison.OrdinalIgnoreCase) ? 4 : 5);
+
+            if (priority < bestPriority)
+            {
+                bestPriority = priority;
+                best = sensor;
+            }
         }
 
-        // Intel Core i7-12650H RAPL exposes "CPU Package" (which already includes Intel UHD iGPU).
-        var chosen =
-            powerSensors.FirstOrDefault(s => s.Name.Equals("CPU Package", StringComparison.OrdinalIgnoreCase)) ??
-            powerSensors.FirstOrDefault(s => s.Name.Equals("Package", StringComparison.OrdinalIgnoreCase)) ??
-            powerSensors.FirstOrDefault(s => s.Name.Contains("Package", StringComparison.OrdinalIgnoreCase)) ??
-            powerSensors.FirstOrDefault(s => s.Name.Contains("CPU Cores", StringComparison.OrdinalIgnoreCase)) ??
-            powerSensors[0];
-
-        var value = Math.Max(0.0, chosen.Value!.Value);
-        cpuPowerW = (cpuPowerW ?? 0.0) + value;
-        cpuSource = $"{hardware.Name} / {chosen.Name}";
+        return best;
     }
 
-    private static void ExtractDiscreteGpuPower(IHardware hardware, ref double? gpuPowerW, ref string? gpuSource)
+    private static void ExtractCpuPowerFallback(IHardware hardware, ref double? cpuPowerW, ref string? cpuSource)
     {
-        var powerSensors = EnumerateSensorsRecursive(hardware)
-            .Where(s => s.SensorType == SensorType.Power && s.Value is { } v && float.IsFinite(v))
-            .ToList();
-
-        if (powerSensors.Count == 0)
+        var chosen = PickPreferredPowerSensor(hardware, isCpu: true);
+        if (chosen?.Value is { } v && float.IsFinite(v))
         {
-            return;
+            cpuPowerW = (cpuPowerW ?? 0.0) + Math.Max(0.0, v);
+            cpuSource = $"{hardware.Name} / {chosen.Name}";
         }
-
-        // NVIDIA RTX 3050 Laptop exposes "GPU Package" or "GPU Power" via NVAPI/NVML.
-        var chosen =
-            powerSensors.FirstOrDefault(s => s.Name.Equals("GPU Package", StringComparison.OrdinalIgnoreCase)) ??
-            powerSensors.FirstOrDefault(s => s.Name.Equals("GPU Power", StringComparison.OrdinalIgnoreCase)) ??
-            powerSensors.FirstOrDefault(s => s.Name.Contains("Package", StringComparison.OrdinalIgnoreCase)) ??
-            powerSensors.FirstOrDefault(s => s.Name.Contains("Total", StringComparison.OrdinalIgnoreCase)) ??
-            powerSensors.FirstOrDefault(s => s.Name.Contains("Core", StringComparison.OrdinalIgnoreCase)) ??
-            powerSensors[0];
-
-        var value = Math.Max(0.0, chosen.Value!.Value);
-        gpuPowerW = (gpuPowerW ?? 0.0) + value;
-        gpuSource = string.IsNullOrEmpty(gpuSource)
-            ? $"{hardware.Name} / {chosen.Name}"
-            : $"{gpuSource}; {hardware.Name} / {chosen.Name}";
     }
 
     private static void ExtractBatterySensors(
@@ -287,6 +314,7 @@ public sealed class HardwareMonitorService : IDisposable
         ref double? levelPct,
         ref double? remainingWh,
         ref double? fullChargedWh,
+        ref double? degradationPct,
         ref int? remainingSec)
     {
         foreach (var sensor in EnumerateSensorsRecursive(hardware))
@@ -326,7 +354,6 @@ public sealed class HardwareMonitorService : IDisposable
                     break;
 
                 case SensorType.Energy:
-                    // LibreHardwareMonitor SensorType.Energy is reported in mWh.
                     var wh = ConvertEnergySensorToWh(val);
                     if (name.Contains("Remaining", StringComparison.OrdinalIgnoreCase))
                     {
@@ -339,8 +366,11 @@ public sealed class HardwareMonitorService : IDisposable
                     break;
 
                 case SensorType.Level:
-                    if (name.Contains("Charge", StringComparison.OrdinalIgnoreCase) &&
-                        !name.Contains("Degradation", StringComparison.OrdinalIgnoreCase))
+                    if (name.Contains("Degradation", StringComparison.OrdinalIgnoreCase))
+                    {
+                        degradationPct = val;
+                    }
+                    else if (name.Contains("Charge", StringComparison.OrdinalIgnoreCase))
                     {
                         levelPct = val;
                     }
@@ -363,9 +393,66 @@ public sealed class HardwareMonitorService : IDisposable
             return 0.0;
         }
 
-        // LHM SensorType.Energy is in mWh (typical laptop battery: 15,000 - 100,000 mWh).
-        // Guard in case a battery reports direct Wh (< 300).
         return rawEnergyValue > 300.0 ? rawEnergyValue / 1000.0 : rawEnergyValue;
+    }
+
+    private void ProbePawnIo()
+    {
+        try
+        {
+            IsPawnIoInstalled = PawnIo.IsInstalled;
+            PawnIoVersion = IsPawnIoInstalled ? PawnIo.Version : null;
+        }
+        catch
+        {
+            IsPawnIoInstalled = false;
+            PawnIoVersion = null;
+        }
+    }
+
+    private static void DisableSensorHistoryRecursive(IHardware hardware)
+    {
+        foreach (var sensor in hardware.Sensors)
+        {
+            sensor.ValuesTimeWindow = TimeSpan.Zero;
+        }
+
+        foreach (var sub in hardware.SubHardware)
+        {
+            DisableSensorHistoryRecursive(sub);
+        }
+    }
+
+    private static void TryUpdateRecursive(IHardware hardware)
+    {
+        try
+        {
+            hardware.Update();
+            foreach (var sub in hardware.SubHardware)
+            {
+                TryUpdateRecursive(sub);
+            }
+        }
+        catch
+        {
+            // Ignore transient device read failures.
+        }
+    }
+
+    private static IEnumerable<ISensor> EnumerateSensorsRecursive(IHardware hardware)
+    {
+        foreach (var sensor in hardware.Sensors)
+        {
+            yield return sensor;
+        }
+
+        foreach (var sub in hardware.SubHardware)
+        {
+            foreach (var subSensor in EnumerateSensorsRecursive(sub))
+            {
+                yield return subSensor;
+            }
+        }
     }
 
     private static void CollectDiagnosticsRecursive(IHardware hardware, List<SensorDiagnosticEntry> entries)
@@ -432,6 +519,12 @@ public sealed class HardwareMonitorService : IDisposable
             }
 
             _disposed = true;
+            _cpuHardware.Clear();
+            _discreteGpuHardware.Clear();
+            _batteryHardware.Clear();
+            _cachedCpuPackageSensor = null;
+            _cachedGpuPowerSensors.Clear();
+
             try
             {
                 _computer?.Close();

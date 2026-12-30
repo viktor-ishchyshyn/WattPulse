@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 
 namespace WattPulse.Services;
@@ -16,12 +18,7 @@ public static class Win32Interop
     public const long WS_EX_NOACTIVATE = 0x08000000L;
 
     public const int WM_HOTKEY = 0x0312;
-
-    public const uint MOD_ALT = 0x0001;
-    public const uint MOD_NOREPEAT = 0x4000;
-    public const uint VK_W = 0x57;
     public const int VK_MENU = 0x12; // Alt key
-    public const int VK_LBUTTON = 0x01;
 
     private static readonly IntPtr HWND_TOPMOST = new(-1);
     private const uint SWP_NOSIZE = 0x0001;
@@ -30,6 +27,13 @@ public static class Win32Interop
     private const uint SWP_NOACTIVATE = 0x0010;
     private const uint SWP_FRAMECHANGED = 0x0020;
     private const uint SWP_SHOWWINDOW = 0x0040;
+
+    private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    private const int DWMWCP_ROUND = 2;
+
+    private const int SM_CXSMICON = 49;
+    private const int SM_CYSMICON = 50;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT
@@ -86,6 +90,27 @@ public static class Win32Interop
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 
+    public static void ApplyWindows11DarkTitleBar(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        try
+        {
+            int dark = 1;
+            DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+
+            int cornerPref = DWMWCP_ROUND;
+            DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPref, sizeof(int));
+        }
+        catch
+        {
+            // Safe no-op on older Windows builds.
+        }
+    }
+
     public static void EnsureTopmostNoActivate(IntPtr hwnd)
     {
         if (hwnd == IntPtr.Zero)
@@ -101,7 +126,10 @@ public static class Win32Interop
     }
 
     public static bool IsKeyDown(int virtualKey)
-        => (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
+        => virtualKey != 0 && (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
+
+    public static bool TryGetCursorPosition(out POINT point)
+        => GetCursorPos(out point);
 
     public static bool IsCursorOverWindow(IntPtr hwnd, int marginPixels = 6)
     {
@@ -146,14 +174,117 @@ public static class Win32Interop
         return new SystemPowerInfo(isAcOnline, batteryPercent, batteryLifeTime);
     }
 
-    public static bool RegisterToggleHotkey(IntPtr hwnd, int hotkeyId)
-        => RegisterHotKey(hwnd, hotkeyId, MOD_ALT | MOD_NOREPEAT, VK_W);
+    public static bool RegisterGlobalHotkey(IntPtr hwnd, int hotkeyId, HotkeyBinding binding)
+    {
+        if (hwnd == IntPtr.Zero || !binding.IsEnabled)
+        {
+            return false;
+        }
 
-    public static void UnregisterToggleHotkey(IntPtr hwnd, int hotkeyId)
+        return RegisterHotKey(hwnd, hotkeyId, binding.Win32Modifiers, binding.VirtualKey);
+    }
+
+    public static void UnregisterGlobalHotkey(IntPtr hwnd, int hotkeyId)
     {
         if (hwnd != IntPtr.Zero)
         {
             UnregisterHotKey(hwnd, hotkeyId);
+        }
+    }
+
+    /// <summary>
+    /// Loads a DPI-appropriate HICON from multi-resolution ICO file bytes without System.Drawing.
+    /// </summary>
+    public static IntPtr CreateSmallIconFromIcoBytes(byte[] icoBytes)
+    {
+        if (icoBytes.Length < 22)
+        {
+            return IntPtr.Zero;
+        }
+
+        var targetW = Math.Max(16, GetSystemMetrics(SM_CXSMICON));
+        var targetH = Math.Max(16, GetSystemMetrics(SM_CYSMICON));
+
+        var count = BitConverter.ToUInt16(icoBytes, 4);
+        if (count == 0)
+        {
+            return IntPtr.Zero;
+        }
+
+        int bestOffset = -1;
+        int bestSize = 0;
+        int bestScore = int.MaxValue;
+
+        for (int i = 0; i < count; i++)
+        {
+            int entryPos = 6 + (i * 16);
+            if (entryPos + 16 > icoBytes.Length)
+            {
+                break;
+            }
+
+            int width = icoBytes[entryPos] == 0 ? 256 : icoBytes[entryPos];
+            int bytesInRes = BitConverter.ToInt32(icoBytes, entryPos + 8);
+            int imageOffset = BitConverter.ToInt32(icoBytes, entryPos + 12);
+
+            if (imageOffset < 0 || bytesInRes <= 0 || imageOffset + bytesInRes > icoBytes.Length)
+            {
+                continue;
+            }
+
+            // Prefer exact or slightly larger icon size so Windows downscales crisply.
+            int diff = width - targetW;
+            int score = diff >= 0 ? diff : (Math.Abs(diff) * 4);
+            if (score < bestScore)
+            {
+                bestScore = score;
+                bestOffset = imageOffset;
+                bestSize = bytesInRes;
+            }
+        }
+
+        if (bestOffset < 0 || bestSize <= 0)
+        {
+            return IntPtr.Zero;
+        }
+
+        var frame = new byte[bestSize];
+        Buffer.BlockCopy(icoBytes, bestOffset, frame, 0, bestSize);
+
+        return CreateIconFromResourceEx(frame, (uint)frame.Length, true, 0x00030000, targetW, targetH, 0);
+    }
+
+    public static void ReleaseIconHandle(IntPtr hIcon)
+    {
+        if (hIcon != IntPtr.Zero)
+        {
+            DestroyIcon(hIcon);
+        }
+    }
+
+    public static void TrimProcessWorkingSet()
+    {
+        try
+        {
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false, compacting: true);
+            SetProcessWorkingSetSizeEx(GetCurrentProcess(), new IntPtr(-1), new IntPtr(-1), 0);
+        }
+        catch
+        {
+            // Best-effort memory trim.
+        }
+    }
+
+    public static double GetProcessWorkingSetMb()
+    {
+        try
+        {
+            using var proc = Process.GetCurrentProcess();
+            return Math.Round(proc.WorkingSet64 / (1024.0 * 1024.0), 1);
+        }
+        catch
+        {
+            return 0.0;
         }
     }
 
@@ -200,6 +331,37 @@ public static class Win32Interop
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr CreateIconFromResourceEx(
+        byte[] presbits,
+        uint dwResSize,
+        bool fIcon,
+        uint dwVer,
+        int cxDesired,
+        int cyDesired,
+        uint flags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyIcon(IntPtr hIcon);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern uint RegisterWindowMessage(string lpString);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS lpSystemPowerStatus);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetProcessWorkingSetSizeEx(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize, uint flags);
 }

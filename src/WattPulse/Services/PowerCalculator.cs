@@ -3,36 +3,49 @@ using WattPulse.Models;
 namespace WattPulse.Services;
 
 /// <summary>
-/// Pure, stateful power calculation and hybrid-discharge alert tracker.
+/// Pure, stateful power calculation with moving-average CPU/GPU smoothing and hybrid-discharge alert tracker.
 /// </summary>
 public sealed class PowerCalculator
 {
     private const int DischargeSmoothingWindow = 8;
     private const double MaxValidRuntimeHours = 99.0;
 
+    private readonly record struct PowerSample(DateTimeOffset Timestamp, double CpuW, double GpuW);
+
+    private readonly Queue<PowerSample> _componentWindow = new();
     private readonly Queue<double> _recentDischargeWatts = new();
     private DateTimeOffset? _hybridDischargeStartUtc;
+    private bool? _lastAcOnline;
 
     public void Reset()
     {
+        _componentWindow.Clear();
         _recentDischargeWatts.Clear();
         _hybridDischargeStartUtc = null;
+        _lastAcOnline = null;
     }
 
     public PowerStatus Compute(HardwareSnapshot snapshot, AppConfig config)
     {
         var cfg = config.Normalize();
 
-        var cpuW = SanitizeNonNegative(snapshot.CpuPowerWatts);
-        var gpuW = SanitizeNonNegative(snapshot.GpuPowerWatts);
+        var rawCpuW = SanitizeNonNegative(snapshot.CpuPowerWatts);
+        var rawGpuW = SanitizeNonNegative(snapshot.GpuPowerWatts);
 
         var chargeRateW = SanitizeNonNegative(snapshot.BatteryChargeRateWatts);
         var dischargeRateW = SanitizeNonNegative(snapshot.BatteryDischargeRateWatts);
 
-        // Net battery rate: positive = charging, negative = discharging
         var rawNetBatteryW = chargeRateW - dischargeRateW;
-
         var isAcOnline = snapshot.IsAcOnline ?? (chargeRateW > cfg.BatteryBalanceDeadbandWatts);
+
+        // Reset smoothing buffer immediately when power source changes (plugged <-> unplugged).
+        if (_lastAcOnline.HasValue && _lastAcOnline.Value != isAcOnline)
+        {
+            _componentWindow.Clear();
+        }
+        _lastAcOnline = isAcOnline;
+
+        var (cpuW, gpuW) = ApplyComponentSmoothing(snapshot.Timestamp, rawCpuW, rawGpuW, cfg.SmoothingWindowSeconds);
 
         var batteryState = ClassifyBatteryFlow(rawNetBatteryW, cfg.BatteryBalanceDeadbandWatts);
         var netBatteryW = batteryState == BatteryFlowState.Balanced ? 0.0 : rawNetBatteryW;
@@ -54,7 +67,6 @@ public sealed class PowerCalculator
             pdInputW = 0.0;
             if (dischargeRateW > 0.5)
             {
-                // When unplugged, battery discharge rate IS the true total laptop consumption.
                 systemPowerW = dischargeRateW;
                 usingBatteryMeasurementForSystem = true;
                 if (snapshot.IsCpuSensorAvailable)
@@ -101,7 +113,7 @@ public sealed class PowerCalculator
                 _recentDischargeWatts.Dequeue();
             }
 
-            var avgDischargeW = _recentDischargeWatts.Average();
+            var avgDischargeW = ComputeAverage(_recentDischargeWatts);
             estimatedTimeToEmpty = CalculateTimeToEmpty(snapshot, isAcOnline, avgDischargeW);
         }
         else
@@ -126,6 +138,15 @@ public sealed class PowerCalculator
             BatteryLevelPercent = snapshot.BatteryLevelPercent is { } lvl && double.IsFinite(lvl)
                 ? Math.Clamp(Math.Round(lvl, 0), 0, 100)
                 : null,
+            BatteryRemainingEnergyWh = snapshot.BatteryRemainingEnergyWh is { } rem && double.IsFinite(rem)
+                ? Math.Round(rem, 1)
+                : null,
+            BatteryFullChargedEnergyWh = snapshot.BatteryFullChargedEnergyWh is { } full && double.IsFinite(full)
+                ? Math.Round(full, 1)
+                : null,
+            BatteryDegradationPercent = snapshot.BatteryDegradationPercent is { } deg && double.IsFinite(deg)
+                ? Math.Clamp(Math.Round(deg, 1), 0, 100)
+                : null,
             PdLimitWatts = cfg.PdLimitWatts,
             IsNearPdLimit = isNearPdLimit,
             IsHybridDischarging = isHybridDischarging,
@@ -138,22 +159,33 @@ public sealed class PowerCalculator
         };
     }
 
-    public static string FormatTimeRemaining(TimeSpan? timeRemaining)
+    public static string FormatTimeRemaining(TimeSpan? timeRemaining, string language = "uk")
     {
         if (timeRemaining is null || timeRemaining.Value <= TimeSpan.Zero)
         {
             return "—";
         }
 
+        var isEn = string.Equals(language, "en", StringComparison.OrdinalIgnoreCase);
         var ts = timeRemaining.Value;
         var totalMinutes = (int)Math.Round(ts.TotalMinutes);
         if (totalMinutes < 1)
         {
-            return "< 1 хв";
+            return isEn ? "< 1m" : "< 1 хв";
         }
 
         var hours = totalMinutes / 60;
         var minutes = totalMinutes % 60;
+
+        if (isEn)
+        {
+            if (hours == 0)
+            {
+                return $"~{minutes}m";
+            }
+
+            return minutes == 0 ? $"~{hours}h" : $"~{hours}h {minutes:D2}m";
+        }
 
         if (hours == 0)
         {
@@ -163,6 +195,64 @@ public sealed class PowerCalculator
         return minutes == 0
             ? $"~{hours} год"
             : $"~{hours} год {minutes:D2} хв";
+    }
+
+    private (double CpuW, double GpuW) ApplyComponentSmoothing(
+        DateTimeOffset timestamp,
+        double cpuW,
+        double gpuW,
+        double smoothingWindowSeconds)
+    {
+        if (smoothingWindowSeconds <= 0.1)
+        {
+            _componentWindow.Clear();
+            return (cpuW, gpuW);
+        }
+
+        if (_componentWindow.Count > 0 && timestamp < _componentWindow.Peek().Timestamp)
+        {
+            _componentWindow.Clear();
+        }
+
+        _componentWindow.Enqueue(new PowerSample(timestamp, cpuW, gpuW));
+
+        var cutoff = timestamp - TimeSpan.FromSeconds(smoothingWindowSeconds);
+        while (_componentWindow.Count > 1 && _componentWindow.Peek().Timestamp < cutoff)
+        {
+            _componentWindow.Dequeue();
+        }
+
+        while (_componentWindow.Count > 24)
+        {
+            _componentWindow.Dequeue();
+        }
+
+        double cpuSum = 0.0;
+        double gpuSum = 0.0;
+        foreach (var sample in _componentWindow)
+        {
+            cpuSum += sample.CpuW;
+            gpuSum += sample.GpuW;
+        }
+
+        var count = _componentWindow.Count;
+        return (cpuSum / count, gpuSum / count);
+    }
+
+    private static double ComputeAverage(Queue<double> queue)
+    {
+        if (queue.Count == 0)
+        {
+            return 0.0;
+        }
+
+        double sum = 0.0;
+        foreach (var v in queue)
+        {
+            sum += v;
+        }
+
+        return sum / queue.Count;
     }
 
     private static BatteryFlowState ClassifyBatteryFlow(double netWatts, double deadband)
@@ -212,7 +302,6 @@ public sealed class PowerCalculator
             }
         }
 
-        // Windows BatteryLifeTime is only reliable when unplugged (returns -1 or huge sentinel on AC).
         if (!isAcOnline && snapshot.WindowsEstimatedRunTimeSeconds is > 0 and <= 360_000)
         {
             return TimeSpan.FromSeconds(snapshot.WindowsEstimatedRunTimeSeconds.Value);
