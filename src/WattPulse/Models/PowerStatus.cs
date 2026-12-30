@@ -63,4 +63,10 @@ public sealed record PowerStatus
     public bool IsCpuSensorAvailable { get; init; }
     public bool IsGpuSensorAvailable { get; init; }
     public bool IsUsingBatteryMeasurementForSystem { get; init; }
+
+    /// <summary>
+    /// True when the laptop's EC firmware reported positive charge rate while RemainingCapacity (mWh)
+    /// physically decreased, so WattPulse corrected the sign to discharging.
+    /// </summary>
+    public bool IsBatterySignCorrected { get; init; }
 }

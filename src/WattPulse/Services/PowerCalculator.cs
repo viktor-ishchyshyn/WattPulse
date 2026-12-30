@@ -3,26 +3,39 @@ using WattPulse.Models;
 namespace WattPulse.Services;
 
 /// <summary>
-/// Pure, stateful power calculation with moving-average CPU/GPU smoothing and hybrid-discharge alert tracker.
+/// Pure, stateful power calculation with moving-average CPU/GPU smoothing,
+/// physical mWh-trend sign-inversion protection (for quirky ASUS/laptop EC firmware),
+/// and sustained hybrid-discharge alert tracking.
 /// </summary>
 public sealed class PowerCalculator
 {
     private const int DischargeSmoothingWindow = 8;
     private const double MaxValidRuntimeHours = 99.0;
+    private const double EnergyTrendWindowSeconds = 25.0;
+    private const double SignInvertMinElapsedSeconds = 6.0;
+    private const double SignInvertDropThresholdWh = -0.020;     // -20 mWh real energy loss
+    private const double SignInvertRecoveryGainWh = 0.015;       // +15 mWh real energy gain
+    private const double SilentDrainMinElapsedSeconds = 15.0;
+    private const double SilentDrainDropThresholdWh = -0.040;    // -40 mWh drop while EC reports 0 W
 
     private readonly record struct PowerSample(DateTimeOffset Timestamp, double CpuW, double GpuW);
+    private readonly record struct EnergySample(DateTimeOffset Timestamp, double RemainingWh);
 
     private readonly Queue<PowerSample> _componentWindow = new();
+    private readonly Queue<EnergySample> _energyTrendWindow = new();
     private readonly Queue<double> _recentDischargeWatts = new();
     private DateTimeOffset? _hybridDischargeStartUtc;
     private bool? _lastAcOnline;
+    private bool _ecSignInvertedDetected;
 
     public void Reset()
     {
         _componentWindow.Clear();
+        _energyTrendWindow.Clear();
         _recentDischargeWatts.Clear();
         _hybridDischargeStartUtc = null;
         _lastAcOnline = null;
+        _ecSignInvertedDetected = false;
     }
 
     public PowerStatus Compute(HardwareSnapshot snapshot, AppConfig config)
@@ -38,17 +51,37 @@ public sealed class PowerCalculator
         var rawNetBatteryW = chargeRateW - dischargeRateW;
         var isAcOnline = snapshot.IsAcOnline ?? (chargeRateW > cfg.BatteryBalanceDeadbandWatts);
 
-        // Reset smoothing buffer immediately when power source changes (plugged <-> unplugged).
+        // Reset buffers immediately when power source changes (plugged <-> unplugged).
         if (_lastAcOnline.HasValue && _lastAcOnline.Value != isAcOnline)
         {
             _componentWindow.Clear();
+            _energyTrendWindow.Clear();
+            _ecSignInvertedDetected = false;
         }
         _lastAcOnline = isAcOnline;
+
+        // Physical guard: verify EC battery flow direction against actual RemainingCapacity (mWh) trend.
+        var batterySignCorrected = false;
+        rawNetBatteryW = ApplyPhysicalEnergyDirectionGuard(
+            snapshot.Timestamp,
+            snapshot.BatteryRemainingEnergyWh,
+            isAcOnline,
+            rawNetBatteryW,
+            out batterySignCorrected);
+
+        // If unplugged, battery can physically only discharge or be 0 W (never charge).
+        if (!isAcOnline && rawNetBatteryW > 0.0)
+        {
+            rawNetBatteryW = -rawNetBatteryW;
+            batterySignCorrected = true;
+        }
 
         var (cpuW, gpuW) = ApplyComponentSmoothing(snapshot.Timestamp, rawCpuW, rawGpuW, cfg.SmoothingWindowSeconds);
 
         var batteryState = ClassifyBatteryFlow(rawNetBatteryW, cfg.BatteryBalanceDeadbandWatts);
         var netBatteryW = batteryState == BatteryFlowState.Balanced ? 0.0 : rawNetBatteryW;
+
+        var effectiveDischargeW = Math.Max(0.0, -rawNetBatteryW);
 
         double systemPowerW;
         double pdInputW;
@@ -65,13 +98,13 @@ public sealed class PowerCalculator
         else
         {
             pdInputW = 0.0;
-            if (dischargeRateW > 0.5)
+            if (effectiveDischargeW > 0.5)
             {
-                systemPowerW = dischargeRateW;
+                systemPowerW = effectiveDischargeW;
                 usingBatteryMeasurementForSystem = true;
                 if (snapshot.IsCpuSensorAvailable)
                 {
-                    impliedOffsetOnBatteryW = Math.Max(0.0, dischargeRateW - (cpuW + gpuW));
+                    impliedOffsetOnBatteryW = Math.Max(0.0, effectiveDischargeW - (cpuW + gpuW));
                 }
             }
             else
@@ -81,8 +114,7 @@ public sealed class PowerCalculator
         }
 
         // Track sustained battery discharge while plugged into AC / USB-C PD.
-        var activeDischargeW = Math.Max(0.0, -rawNetBatteryW);
-        var isHybridDischarging = isAcOnline && activeDischargeW > cfg.DischargeAlertThresholdWatts;
+        var isHybridDischarging = isAcOnline && effectiveDischargeW > cfg.DischargeAlertThresholdWatts;
 
         TimeSpan sustainedDuration;
         if (isHybridDischarging)
@@ -105,9 +137,9 @@ public sealed class PowerCalculator
 
         // Smooth discharge rate for stable ETA estimation.
         TimeSpan? estimatedTimeToEmpty = null;
-        if (batteryState == BatteryFlowState.Discharging && activeDischargeW > 0.5)
+        if (batteryState == BatteryFlowState.Discharging && effectiveDischargeW > 0.5)
         {
-            _recentDischargeWatts.Enqueue(activeDischargeW);
+            _recentDischargeWatts.Enqueue(effectiveDischargeW);
             while (_recentDischargeWatts.Count > DischargeSmoothingWindow)
             {
                 _recentDischargeWatts.Dequeue();
@@ -155,7 +187,8 @@ public sealed class PowerCalculator
             EstimatedTimeToEmpty = estimatedTimeToEmpty,
             IsCpuSensorAvailable = snapshot.IsCpuSensorAvailable,
             IsGpuSensorAvailable = snapshot.IsGpuSensorAvailable,
-            IsUsingBatteryMeasurementForSystem = usingBatteryMeasurementForSystem
+            IsUsingBatteryMeasurementForSystem = usingBatteryMeasurementForSystem,
+            IsBatterySignCorrected = batterySignCorrected
         };
     }
 
@@ -195,6 +228,80 @@ public sealed class PowerCalculator
         return minutes == 0
             ? $"~{hours} год"
             : $"~{hours} год {minutes:D2} хв";
+    }
+
+    private double ApplyPhysicalEnergyDirectionGuard(
+        DateTimeOffset timestamp,
+        double? remainingWh,
+        bool isAcOnline,
+        double rawNetBatteryW,
+        out bool signCorrected)
+    {
+        signCorrected = false;
+
+        if (remainingWh is not { } wh || !double.IsFinite(wh) || wh <= 0.0)
+        {
+            return rawNetBatteryW;
+        }
+
+        if (_energyTrendWindow.Count > 0 && timestamp < _energyTrendWindow.Peek().Timestamp)
+        {
+            _energyTrendWindow.Clear();
+            _ecSignInvertedDetected = false;
+        }
+
+        _energyTrendWindow.Enqueue(new EnergySample(timestamp, wh));
+
+        var cutoff = timestamp - TimeSpan.FromSeconds(EnergyTrendWindowSeconds);
+        while (_energyTrendWindow.Count > 2 && _energyTrendWindow.Peek().Timestamp < cutoff)
+        {
+            _energyTrendWindow.Dequeue();
+        }
+
+        while (_energyTrendWindow.Count > 40)
+        {
+            _energyTrendWindow.Dequeue();
+        }
+
+        if (_energyTrendWindow.Count < 2)
+        {
+            return rawNetBatteryW;
+        }
+
+        var oldest = _energyTrendWindow.Peek();
+        var elapsedSec = (timestamp - oldest.Timestamp).TotalSeconds;
+        var deltaWh = wh - oldest.RemainingWh;
+
+        // If battery physically gains energy, clear any previous sign-inversion lock.
+        if (deltaWh >= SignInvertRecoveryGainWh || rawNetBatteryW <= 0.5)
+        {
+            _ecSignInvertedDetected = false;
+        }
+
+        // Case 1: Firmware reports positive "+W charging" on AC while remaining mWh is physically falling!
+        if (isAcOnline && rawNetBatteryW > 1.0 && elapsedSec >= SignInvertMinElapsedSeconds && deltaWh <= SignInvertDropThresholdWh)
+        {
+            _ecSignInvertedDetected = true;
+        }
+
+        if (_ecSignInvertedDetected && rawNetBatteryW > 0.5)
+        {
+            signCorrected = true;
+            return -Math.Abs(rawNetBatteryW);
+        }
+
+        // Case 2: Firmware reports ~0 W on AC while remaining mWh drops significantly (silent hybrid drain).
+        if (isAcOnline && Math.Abs(rawNetBatteryW) <= 0.5 && elapsedSec >= SilentDrainMinElapsedSeconds && deltaWh <= SilentDrainDropThresholdWh)
+        {
+            var derivedDischargeW = Math.Abs(deltaWh) / (elapsedSec / 3600.0);
+            if (derivedDischargeW > 3.0 && derivedDischargeW < 150.0)
+            {
+                signCorrected = true;
+                return -derivedDischargeW;
+            }
+        }
+
+        return rawNetBatteryW;
     }
 
     private (double CpuW, double GpuW) ApplyComponentSmoothing(

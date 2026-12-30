@@ -277,6 +277,134 @@ public sealed class PowerCalculatorTests
         Assert.Equal(30.0, s10.SystemPowerWatts);
     }
 
+    [Fact]
+    public void WindowsBatteryReader_PositiveRateWithDischargingFlag_ResolvesAsDischarge()
+    {
+        // PowerOnline (0x1) | Discharging (0x2) with positive unsigned mW rate (exact ASUS / LHM bug!)
+        var (chargeW, dischargeW) = WindowsBatteryReader.ResolveChargeDischargeRates(0x1 | 0x2, +22000);
+        Assert.Equal(0.0, chargeW);
+        Assert.Equal(22.0, dischargeW);
+
+        // PowerOnline (0x1) | Charging (0x4) with positive rate => charging
+        var (c2, d2) = WindowsBatteryReader.ResolveChargeDischargeRates(0x1 | 0x4, +15000);
+        Assert.Equal(15.0, c2);
+        Assert.Equal(0.0, d2);
+
+        // Unplugged (0x0) with positive rate => must be discharge
+        var (c3, d3) = WindowsBatteryReader.ResolveChargeDischargeRates(0x0, +18500);
+        Assert.Equal(0.0, c3);
+        Assert.Equal(18.5, d3);
+    }
+
+    [Fact]
+    public void PhysicalEnergyTrendGuard_FlipsInvertedAsusEcChargeRateWhenCapacityDrops()
+    {
+        var calc = new PowerCalculator();
+        var config = new AppConfig
+        {
+            BaseSystemOffset = 10.0,
+            PdLimitWatts = 65.0,
+            SmoothingWindowSeconds = 0.0,
+            DischargeAlertThresholdWatts = 3.0,
+            DischargeAlertDelaySeconds = 15.0
+        };
+
+        // Simulates buggy ASUS EC reporting "+20 W charging" while battery physically drops from 23.300 Wh down at ~20 W!
+        // At 20 W drain, 8 seconds loses 20 * (8 / 3600) = 0.0444 Wh (44.4 mWh).
+        var s0 = calc.Compute(new HardwareSnapshot
+        {
+            Timestamp = T0,
+            IsAcOnline = true,
+            CpuPowerWatts = 35.0,
+            GpuPowerWatts = 40.0,
+            BatteryChargeRateWatts = 20.0, // Buggy EC reports positive!
+            BatteryRemainingEnergyWh = 23.300,
+            BatteryFullChargedEnergyWh = 29.336,
+            BatteryLevelPercent = 79.4
+        }, config);
+
+        // At t=8s: RemainingWh dropped by -44 mWh while EC still claims "+20 W" => guard MUST flip to -20 W!
+        var s8 = calc.Compute(new HardwareSnapshot
+        {
+            Timestamp = T0.AddSeconds(8),
+            IsAcOnline = true,
+            CpuPowerWatts = 35.0,
+            GpuPowerWatts = 40.0,
+            BatteryChargeRateWatts = 20.0,
+            BatteryRemainingEnergyWh = 23.256,
+            BatteryFullChargedEnergyWh = 29.336,
+            BatteryLevelPercent = 79.2
+        }, config);
+
+        Assert.True(s8.IsBatterySignCorrected);
+        Assert.Equal(BatteryFlowState.Discharging, s8.BatteryState);
+        Assert.Equal(-20.0, s8.NetBatteryWatts);
+        Assert.Equal(85.0, s8.SystemPowerWatts);  // 35 + 40 + 10
+        Assert.Equal(65.0, s8.PdInputWatts);      // 85 - 20 = 65 W (NOT 105 W!)
+        Assert.True(s8.IsHybridDischarging);
+
+        // Continue discharging past 15s from detection (t=24s) => red alert MUST trigger!
+        var s24 = calc.Compute(new HardwareSnapshot
+        {
+            Timestamp = T0.AddSeconds(24),
+            IsAcOnline = true,
+            CpuPowerWatts = 35.0,
+            GpuPowerWatts = 40.0,
+            BatteryChargeRateWatts = 20.0,
+            BatteryRemainingEnergyWh = 23.167,
+            BatteryFullChargedEnergyWh = 29.336,
+            BatteryLevelPercent = 78.9
+        }, config);
+
+        Assert.True(s24.IsBatterySignCorrected);
+        Assert.True(s24.IsDischargeAlertActive);
+        Assert.NotNull(s24.EstimatedTimeToEmpty);
+    }
+
+    [Fact]
+    public void PhysicalEnergyTrendGuard_ReleasesCorrectionWhenRealChargingResumes()
+    {
+        var calc = new PowerCalculator();
+        var config = new AppConfig { SmoothingWindowSeconds = 0.0 };
+
+        calc.Compute(new HardwareSnapshot
+        {
+            Timestamp = T0,
+            IsAcOnline = true,
+            CpuPowerWatts = 30.0,
+            GpuPowerWatts = 35.0,
+            BatteryChargeRateWatts = 15.0,
+            BatteryRemainingEnergyWh = 23.000
+        }, config);
+
+        var inverted = calc.Compute(new HardwareSnapshot
+        {
+            Timestamp = T0.AddSeconds(10),
+            IsAcOnline = true,
+            CpuPowerWatts = 30.0,
+            GpuPowerWatts = 35.0,
+            BatteryChargeRateWatts = 15.0,
+            BatteryRemainingEnergyWh = 22.950 // -50 mWh drop
+        }, config);
+        Assert.True(inverted.IsBatterySignCorrected);
+        Assert.Equal(-15.0, inverted.NetBatteryWatts);
+
+        // Load stops; battery now physically gains +30 mWh over the window -> sign returns to genuine +15 W
+        var recovered = calc.Compute(new HardwareSnapshot
+        {
+            Timestamp = T0.AddSeconds(38),
+            IsAcOnline = true,
+            CpuPowerWatts = 10.0,
+            GpuPowerWatts = 5.0,
+            BatteryChargeRateWatts = 15.0,
+            BatteryRemainingEnergyWh = 23.030
+        }, config);
+
+        Assert.False(recovered.IsBatterySignCorrected);
+        Assert.Equal(BatteryFlowState.Charging, recovered.BatteryState);
+        Assert.Equal(15.0, recovered.NetBatteryWatts);
+    }
+
     [Theory]
     [InlineData(null, "—")]
     [InlineData(0.5, "< 1 хв")]
