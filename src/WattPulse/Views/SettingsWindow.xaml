@@ -4,9 +4,9 @@
         Title="WattPulse — Налаштування"
         Icon="pack://application:,,,/Assets/wattpulse.ico"
         Width="520"
-        Height="680"
+        Height="640"
         MinWidth="480"
-        MinHeight="520"
+        MinHeight="500"
         ResizeMode="CanMinimize"
         WindowStartupLocation="CenterScreen"
         Background="#0B111E"
@@ -15,42 +15,16 @@
 
     <Grid>
         <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <!-- Top Header Bar -->
-        <Border Grid.Row="0" Background="#0F1729" BorderBrush="#1F2D45" BorderThickness="0,0,0,1" Padding="20,14">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
-
-                <Image Source="pack://application:,,,/Assets/wattpulse.ico"
-                       Width="32"
-                       Height="32"
-                       RenderOptions.BitmapScalingMode="HighQuality"
-                       VerticalAlignment="Center" />
-
-                <StackPanel Grid.Column="1" Margin="12,0,0,0" VerticalAlignment="Center">
-                    <TextBlock x:Name="HeaderTitle"
-                               Text="Налаштування"
-                               FontSize="17"
-                               FontWeight="Bold"
-                               Foreground="#F8FAFC" />
-                    <TextBlock x:Name="HeaderSubtitle"
-                               Text=""
-                               FontSize="11.5"
-                               Foreground="#7D8FA9"
-                               Margin="0,1,0,0" />
-                </StackPanel>
-            </Grid>
-        </Border>
-
-        <!-- Scrollable Content -->
-        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="18,14">
+        <!-- Scrollable Content (custom PreviewMouseWheel smooths Precision Touchpad & mouse wheel) -->
+        <ScrollViewer x:Name="SettingsScrollViewer"
+                      Grid.Row="0"
+                      VerticalScrollBarVisibility="Auto"
+                      Padding="18,16,18,14"
+                      PreviewMouseWheel="OnSettingsPreviewMouseWheel">
             <StackPanel>
                 <!-- Section 1: Power & Calibration -->
                 <Border Background="#131C2E" BorderBrush="#23324D" BorderThickness="1" CornerRadius="10" Padding="15,13" Margin="0,0,0,12">
@@ -72,7 +46,7 @@
                                 <TextBlock x:Name="OffsetTitle" Text="BaseSystemOffset (Вт)" FontSize="12.5" Foreground="#E2E8F0" />
                                 <TextBlock x:Name="OffsetDesc" Text="" FontSize="10.5" Foreground="#7D8FA9" />
                             </StackPanel>
-                            <TextBox x:Name="OffsetTextBox" Grid.Column="1" Style="{StaticResource ModernTextBoxStyle}" HorizontalContentAlignment="Right" />
+                            <TextBox x:Name="OffsetTextBox" Grid.Column="1" Style="{StaticResource ModernTextBoxStyle}" HorizontalContentAlignment="Right" TextChanged="OnFieldEdited" />
                         </Grid>
 
                         <!-- Live Calibration Hint (shown on battery) -->
@@ -135,7 +109,7 @@
                                 <TextBlock x:Name="IntervalTitle" Text="Інтервал оновлення (сек)" FontSize="12.5" Foreground="#E2E8F0" />
                                 <TextBlock x:Name="IntervalDesc" Text="" FontSize="10.5" Foreground="#7D8FA9" />
                             </StackPanel>
-                            <TextBox x:Name="IntervalTextBox" Grid.Column="1" Style="{StaticResource ModernTextBoxStyle}" HorizontalContentAlignment="Right" />
+                            <TextBox x:Name="IntervalTextBox" Grid.Column="1" Style="{StaticResource ModernTextBoxStyle}" HorizontalContentAlignment="Right" TextChanged="OnFieldEdited" />
                         </Grid>
 
                         <!-- Smoothing Window -->
@@ -148,7 +122,7 @@
                                 <TextBlock x:Name="SmoothingTitle" Text="Згладжування CPU / GPU (сек)" FontSize="12.5" Foreground="#E2E8F0" />
                                 <TextBlock x:Name="SmoothingDesc" Text="" FontSize="10.5" Foreground="#7D8FA9" />
                             </StackPanel>
-                            <TextBox x:Name="SmoothingTextBox" Grid.Column="1" Style="{StaticResource ModernTextBoxStyle}" HorizontalContentAlignment="Right" />
+                            <TextBox x:Name="SmoothingTextBox" Grid.Column="1" Style="{StaticResource ModernTextBoxStyle}" HorizontalContentAlignment="Right" TextChanged="OnFieldEdited" />
                         </Grid>
 
                         <!-- Discharge Threshold -->
@@ -161,7 +135,7 @@
                                 <TextBlock x:Name="AlertThresholdTitle" Text="Поріг розряду на живленні (Вт)" FontSize="12.5" Foreground="#E2E8F0" />
                                 <TextBlock x:Name="AlertThresholdDesc" Text="" FontSize="10.5" Foreground="#7D8FA9" />
                             </StackPanel>
-                            <TextBox x:Name="AlertThresholdTextBox" Grid.Column="1" Style="{StaticResource ModernTextBoxStyle}" HorizontalContentAlignment="Right" />
+                            <TextBox x:Name="AlertThresholdTextBox" Grid.Column="1" Style="{StaticResource ModernTextBoxStyle}" HorizontalContentAlignment="Right" TextChanged="OnFieldEdited" />
                         </Grid>
 
                         <!-- Discharge Delay -->
@@ -174,7 +148,7 @@
                                 <TextBlock x:Name="AlertDelayTitle" Text="Затримка червоної рамки (сек)" FontSize="12.5" Foreground="#E2E8F0" />
                                 <TextBlock x:Name="AlertDelayDesc" Text="" FontSize="10.5" Foreground="#7D8FA9" />
                             </StackPanel>
-                            <TextBox x:Name="AlertDelayTextBox" Grid.Column="1" Style="{StaticResource ModernTextBoxStyle}" HorizontalContentAlignment="Right" />
+                            <TextBox x:Name="AlertDelayTextBox" Grid.Column="1" Style="{StaticResource ModernTextBoxStyle}" HorizontalContentAlignment="Right" TextChanged="OnFieldEdited" />
                         </Grid>
                     </StackPanel>
                 </Border>
@@ -243,6 +217,7 @@
                             <StackPanel>
                                 <TextBlock x:Name="OpacityTitle" Text="Непрозорість фону" FontSize="12.5" Foreground="#E2E8F0" Margin="0,0,0,4" />
                                 <Slider x:Name="OpacitySlider"
+                                        Style="{StaticResource ModernSliderStyle}"
                                         Minimum="0.35"
                                         Maximum="1.0"
                                         SmallChange="0.05"
@@ -258,9 +233,9 @@
                                        HorizontalAlignment="Right" />
                         </Grid>
 
-                        <CheckBox x:Name="BreakdownCheckBox" Style="{StaticResource ToggleSwitchStyle}" Margin="0,4" />
-                        <CheckBox x:Name="SnapEdgesCheckBox" Style="{StaticResource ToggleSwitchStyle}" Margin="0,4" />
-                        <CheckBox x:Name="NotifyAlertCheckBox" Style="{StaticResource ToggleSwitchStyle}" Margin="0,4" />
+                        <CheckBox x:Name="BreakdownCheckBox" Style="{StaticResource ToggleSwitchStyle}" Margin="0,4" Click="OnVisualOptionClick" />
+                        <CheckBox x:Name="SnapEdgesCheckBox" Style="{StaticResource ToggleSwitchStyle}" Margin="0,4" Click="OnOptionToggled" />
+                        <CheckBox x:Name="NotifyAlertCheckBox" Style="{StaticResource ToggleSwitchStyle}" Margin="0,4" Click="OnOptionToggled" />
                     </StackPanel>
                 </Border>
 
@@ -286,8 +261,8 @@
                             </StackPanel>
                         </Grid>
 
-                        <CheckBox x:Name="StartHiddenCheckBox" Style="{StaticResource ToggleSwitchStyle}" Margin="0,4" />
-                        <CheckBox x:Name="AutostartCheckBox" Style="{StaticResource ToggleSwitchStyle}" Margin="0,4" />
+                        <CheckBox x:Name="StartHiddenCheckBox" Style="{StaticResource ToggleSwitchStyle}" Margin="0,4" Click="OnOptionToggled" />
+                        <CheckBox x:Name="AutostartCheckBox" Style="{StaticResource ToggleSwitchStyle}" Margin="0,4" Click="OnOptionToggled" />
                     </StackPanel>
                 </Border>
 
@@ -309,37 +284,30 @@
         </ScrollViewer>
 
         <!-- Bottom Action Footer -->
-        <Border Grid.Row="2" Background="#0F1729" BorderBrush="#1F2D45" BorderThickness="0,1,0,0" Padding="18,12">
+        <Border Grid.Row="1" Background="#0F1729" BorderBrush="#1F2D45" BorderThickness="0,1,0,0" Padding="18,12">
             <Grid>
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
-                <Button x:Name="OpenConfigBtn"
-                        Grid.Column="0"
-                        Content="config.json"
-                        Style="{StaticResource SecondaryButtonStyle}"
-                        Click="OnOpenConfigClick" />
-
                 <Button x:Name="ResetBtn"
-                        Grid.Column="1"
+                        Grid.Column="0"
                         Content="Скинути"
-                        Margin="8,0,0,0"
                         Style="{StaticResource SecondaryButtonStyle}"
                         Click="OnResetDefaultsClick" />
 
                 <Button x:Name="CancelBtn"
-                        Grid.Column="3"
-                        Content="Скасувати"
+                        Grid.Column="2"
+                        Content="Закрити"
                         Style="{StaticResource SecondaryButtonStyle}"
                         Click="OnCancelClick" />
 
                 <Button x:Name="SaveBtn"
-                        Grid.Column="4"
+                        Grid.Column="3"
+                        MinWidth="104"
                         Content="Зберегти"
                         Margin="8,0,0,0"
                         Style="{StaticResource PrimaryButtonStyle}"

@@ -98,6 +98,8 @@ public sealed class PowerCalculatorTests
         Assert.True(s0.IsHybridDischarging);
         Assert.False(s0.IsDischargeAlertActive);
 
+        for (int t = 2; t < 14; t += 2) calc.Compute(MakeSnapshot(t, 12), config);
+
         // At 14 seconds: still below 15s threshold
         var s14 = calc.Compute(MakeSnapshot(14, 12.0), config);
         Assert.False(s14.IsDischargeAlertActive);
@@ -181,6 +183,8 @@ public sealed class PowerCalculatorTests
         };
 
         var s1 = calc.Compute(snap1, config);
+        Assert.Null(s1.ImpliedOffsetOnBatteryWatts);
+        for (int t = 2; t < 30; t += 2) calc.Compute(snap1 with { Timestamp = T0.AddSeconds(t) }, config);
         var s2 = calc.Compute(snap1 with { Timestamp = T0.AddSeconds(30) }, config);
 
         Assert.False(s2.IsAcOnline);
@@ -197,16 +201,16 @@ public sealed class PowerCalculatorTests
     }
 
     [Fact]
-    public void ConvertEnergySensorToWh_HandlesMilliwattHoursAndDirectWh()
+    public void NativeCapacityUsesDeclaredUnitsAndRejectsUnknownValues()
     {
-        Assert.Equal(38.4, HardwareMonitorService.ConvertEnergySensorToWh(38400.0), precision: 3);
-        Assert.Equal(48.0, HardwareMonitorService.ConvertEnergySensorToWh(48.0), precision: 3);
-        Assert.Equal(0.0, HardwareMonitorService.ConvertEnergySensorToWh(-10.0));
-        Assert.Equal(0.0, HardwareMonitorService.ConvertEnergySensorToWh(double.NaN));
+        Assert.Equal(38.4, WindowsBatteryReader.EnergyWh(38400, false));
+        Assert.Equal(0.048, WindowsBatteryReader.EnergyWh(48, false));
+        Assert.Null(WindowsBatteryReader.EnergyWh(48, true));
+        Assert.Null(WindowsBatteryReader.EnergyWh(uint.MaxValue, false));
     }
 
     [Fact]
-    public void MissingCpuSensor_StillComputesGpuAndOffsetAndFlagsUnavailable()
+    public void MissingCpuSensor_PreservesGpuButWithholdsIncompleteTotals()
     {
         var calc = new PowerCalculator();
         var config = new AppConfig { BaseSystemOffset = 10.0 };
@@ -225,8 +229,9 @@ public sealed class PowerCalculatorTests
 
         Assert.False(status.IsCpuSensorAvailable);
         Assert.True(status.IsGpuSensorAvailable);
-        Assert.Equal(16.0, status.SystemPowerWatts);
-        Assert.Equal(16.0, status.PdInputWatts);
+        Assert.Equal(6, status.GpuPowerWatts);
+        Assert.Null(status.SystemPowerWatts);
+        Assert.Null(status.PdInputWatts);
     }
 
     [Fact]
@@ -323,6 +328,17 @@ public sealed class PowerCalculatorTests
             BatteryLevelPercent = 79.4
         }, config);
 
+        void ContinueUntil(int from, int until)
+        {
+            for (int t = from; t < until; t += 2)
+                calc.Compute(new HardwareSnapshot
+                {
+                    Timestamp = T0.AddSeconds(t), IsAcOnline = true, CpuPowerWatts = 35,
+                    GpuPowerWatts = 40, BatteryChargeRateWatts = 20,
+                    BatteryRemainingEnergyWh = 23.3 - t * 20 / 3600.0
+                }, config);
+        }
+        ContinueUntil(2, 8);
         // At t=8s: RemainingWh dropped by -44 mWh while EC still claims "+20 W" => guard MUST flip to -20 W!
         var s8 = calc.Compute(new HardwareSnapshot
         {
@@ -343,6 +359,7 @@ public sealed class PowerCalculatorTests
         Assert.Equal(65.0, s8.PdInputWatts);      // 85 - 20 = 65 W (NOT 105 W!)
         Assert.True(s8.IsHybridDischarging);
 
+        ContinueUntil(10, 24);
         // Continue discharging past 15s from detection (t=24s) => red alert MUST trigger!
         var s24 = calc.Compute(new HardwareSnapshot
         {
@@ -377,6 +394,13 @@ public sealed class PowerCalculatorTests
             BatteryRemainingEnergyWh = 23.000
         }, config);
 
+        for (int t = 2; t < 10; t += 2)
+            calc.Compute(new HardwareSnapshot
+            {
+                Timestamp = T0.AddSeconds(t), IsAcOnline = true, BatteryChargeRateWatts = 15,
+                BatteryRemainingEnergyWh = 23 - 0.005 * t
+            }, config);
+
         var inverted = calc.Compute(new HardwareSnapshot
         {
             Timestamp = T0.AddSeconds(10),
@@ -389,15 +413,15 @@ public sealed class PowerCalculatorTests
         Assert.True(inverted.IsBatterySignCorrected);
         Assert.Equal(-15.0, inverted.NetBatteryWatts);
 
-        // Load stops; battery now physically gains +30 mWh over the window -> sign returns to genuine +15 W
+        // Load stops. Even the first 2 mWh gain releases the correction.
         var recovered = calc.Compute(new HardwareSnapshot
         {
-            Timestamp = T0.AddSeconds(38),
+            Timestamp = T0.AddSeconds(12),
             IsAcOnline = true,
             CpuPowerWatts = 10.0,
             GpuPowerWatts = 5.0,
             BatteryChargeRateWatts = 15.0,
-            BatteryRemainingEnergyWh = 23.030
+            BatteryRemainingEnergyWh = 22.952
         }, config);
 
         Assert.False(recovered.IsBatterySignCorrected);

@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="WattPulse"
         Icon="pack://application:,,,/Assets/wattpulse.ico"
+        WindowStartupLocation="Manual"
         WindowStyle="None"
         AllowsTransparency="True"
         Background="Transparent"
@@ -16,7 +17,7 @@
         MouseLeftButtonDown="OnCardMouseLeftButtonDown"
         MouseRightButtonUp="OnCardMouseRightButtonUp">
 
-    <Grid x:Name="RootContainer" Margin="4">
+    <Grid x:Name="RootContainer" Margin="2">
         <Grid.LayoutTransform>
             <ScaleTransform x:Name="OverlayScaleTransform" ScaleX="1" ScaleY="1" />
         </Grid.LayoutTransform>
@@ -162,7 +163,11 @@
                                    HorizontalAlignment="Center" />
                     </Border>
 
-                    <!-- CPU Sensor / PawnIO Hint -->
+                    <TextBlock x:Name="RuntimeText" Visibility="Collapsed"
+                               HorizontalAlignment="Right" Margin="0,4,0,0"
+                               Foreground="#CBD5E1" FontSize="11" />
+
+                    <!-- Missing or inconsistent telemetry -->
                     <Border x:Name="SensorHintBanner"
                             Visibility="Collapsed"
                             Margin="0,6,0,0"

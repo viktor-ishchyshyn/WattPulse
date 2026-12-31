@@ -51,10 +51,10 @@ public sealed class HotkeyAndLocalizationTests
         try
         {
             LocalizationService.CurrentLanguage = "uk";
-            Assert.Equal("Вхід (PD):", LocalizationService.T("HudInputPd"));
+            Assert.Equal("Вхід (AC/PD):", LocalizationService.T("HudInputPd"));
 
             LocalizationService.CurrentLanguage = "en";
-            Assert.Equal("Input (PD):", LocalizationService.T("HudInputPd"));
+            Assert.Equal("Input (AC/PD):", LocalizationService.T("HudInputPd"));
             Assert.Equal("~2h 15m", PowerCalculator.FormatTimeRemaining(TimeSpan.FromMinutes(135), "en"));
         }
         finally

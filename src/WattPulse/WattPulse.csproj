@@ -10,7 +10,7 @@
     <ApplicationIcon>Assets\wattpulse.ico</ApplicationIcon>
     <AssemblyName>WattPulse</AssemblyName>
     <RootNamespace>WattPulse</RootNamespace>
-    <Version>1.1.0</Version>
+    <Version>1.2.0</Version>
     <Product>WattPulse</Product>
     <Description>Lightweight Windows 11 laptop power &amp; USB-C PD battery drain overlay monitor</Description>
 

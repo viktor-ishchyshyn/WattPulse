@@ -15,6 +15,39 @@
         <SolidColorBrush x:Key="TextSecondaryBrush" Color="#CBD5E1" />
         <SolidColorBrush x:Key="TextMutedBrush" Color="#7D8FA9" />
 
+        <!-- Pure vector WattPulse logo (razor-sharp at every DPI; avoids WPF picking 16px ICO frame) -->
+        <DrawingImage x:Key="WattPulseLogoImage">
+            <DrawingImage.Drawing>
+                <DrawingGroup>
+                    <GeometryDrawing>
+                        <GeometryDrawing.Brush>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                <GradientStop Color="#162642" Offset="0" />
+                                <GradientStop Color="#090F1C" Offset="1" />
+                            </LinearGradientBrush>
+                        </GeometryDrawing.Brush>
+                        <GeometryDrawing.Pen>
+                            <Pen Brush="#38BDF8" Thickness="1.8" />
+                        </GeometryDrawing.Pen>
+                        <GeometryDrawing.Geometry>
+                            <RectangleGeometry Rect="2,2,28,28" RadiusX="7" RadiusY="7" />
+                        </GeometryDrawing.Geometry>
+                    </GeometryDrawing>
+                    <GeometryDrawing>
+                        <GeometryDrawing.Brush>
+                            <LinearGradientBrush StartPoint="0.5,0" EndPoint="0.5,1">
+                                <GradientStop Color="#BAE6FD" Offset="0" />
+                                <GradientStop Color="#0EA5E9" Offset="1" />
+                            </LinearGradientBrush>
+                        </GeometryDrawing.Brush>
+                        <GeometryDrawing.Geometry>
+                            <PathGeometry Figures="M 18.2,5.5 L 8.7,17.3 L 15.3,17.3 L 13.1,26.8 L 23.3,14.5 L 16.7,14.5 Z" />
+                        </GeometryDrawing.Geometry>
+                    </GeometryDrawing>
+                </DrawingGroup>
+            </DrawingImage.Drawing>
+        </DrawingImage>
+
         <!-- Modern Windows 11 Toggle Switch Style for CheckBox -->
         <Style x:Key="ToggleSwitchStyle" TargetType="CheckBox">
             <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}" />
@@ -161,6 +194,12 @@
                             <Trigger Property="IsPressed" Value="True">
                                 <Setter TargetName="Bd" Property="Background" Value="#075985" />
                             </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Background" Value="#162236" />
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#23324D" />
+                                <Setter Property="Foreground" Value="#5E718D" />
+                                <Setter Property="Cursor" Value="Arrow" />
+                            </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
@@ -199,6 +238,83 @@
                                 <Setter Property="Foreground" Value="#E0F2FE" />
                             </Trigger>
                         </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Modern Windows 11 Dark Slider -->
+        <Style x:Key="ModernSliderStyle" TargetType="Slider">
+            <Setter Property="IsMoveToPointEnabled" Value="True" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Height" Value="24" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Slider">
+                        <Grid VerticalAlignment="Center">
+                            <Border Height="5"
+                                    CornerRadius="2.5"
+                                    Background="#24324B"
+                                    VerticalAlignment="Center" />
+                            <Track x:Name="PART_Track" VerticalAlignment="Center">
+                                <Track.DecreaseRepeatButton>
+                                    <RepeatButton Command="Slider.DecreaseLarge">
+                                        <RepeatButton.Template>
+                                            <ControlTemplate TargetType="RepeatButton">
+                                                <Border Height="5"
+                                                        CornerRadius="2.5,0,0,2.5"
+                                                        Background="#38BDF8"
+                                                        VerticalAlignment="Center" />
+                                            </ControlTemplate>
+                                        </RepeatButton.Template>
+                                    </RepeatButton>
+                                </Track.DecreaseRepeatButton>
+                                <Track.IncreaseRepeatButton>
+                                    <RepeatButton Command="Slider.IncreaseLarge">
+                                        <RepeatButton.Template>
+                                            <ControlTemplate TargetType="RepeatButton">
+                                                <Border Height="5"
+                                                        Background="Transparent"
+                                                        VerticalAlignment="Center" />
+                                            </ControlTemplate>
+                                        </RepeatButton.Template>
+                                    </RepeatButton>
+                                </Track.IncreaseRepeatButton>
+                                <Track.Thumb>
+                                    <Thumb Width="16" Height="16">
+                                        <Thumb.Template>
+                                            <ControlTemplate TargetType="Thumb">
+                                                <Grid>
+                                                    <Ellipse x:Name="GlowRing"
+                                                             Width="16"
+                                                             Height="16"
+                                                             Fill="#0B111E"
+                                                             Stroke="#38BDF8"
+                                                             StrokeThickness="2.2" />
+                                                    <Ellipse x:Name="CoreDot"
+                                                             Width="8"
+                                                             Height="8"
+                                                             Fill="#E0F2FE" />
+                                                </Grid>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="GlowRing" Property="Stroke" Value="#7DD3FC" />
+                                                        <Setter TargetName="CoreDot" Property="Width" Value="10" />
+                                                        <Setter TargetName="CoreDot" Property="Height" Value="10" />
+                                                        <Setter TargetName="CoreDot" Property="Fill" Value="#FFFFFF" />
+                                                    </Trigger>
+                                                    <Trigger Property="IsDragging" Value="True">
+                                                        <Setter TargetName="GlowRing" Property="Fill" Value="#0284C7" />
+                                                        <Setter TargetName="CoreDot" Property="Fill" Value="#FFFFFF" />
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Thumb.Template>
+                                    </Thumb>
+                                </Track.Thumb>
+                            </Track>
+                        </Grid>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>

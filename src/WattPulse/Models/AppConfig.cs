@@ -2,7 +2,7 @@ using WattPulse.Services;
 
 namespace WattPulse.Models;
 
-public sealed class AppConfig
+public sealed record AppConfig
 {
     /// <summary>
     /// UI language: "uk" (Ukrainian) or "en" (English).
@@ -60,6 +60,10 @@ public sealed class AppConfig
     /// </summary>
     public double? OverlayTop { get; set; }
 
+    // Keep legacy DIP coordinates readable, use pixel coordinates on mixed-DPI desktops.
+    public int? OverlayPixelLeft { get; set; }
+    public int? OverlayPixelTop { get; set; }
+
     /// <summary>
     /// Background card opacity (0.35 - 1.0).
     /// </summary>
@@ -105,6 +109,7 @@ public sealed class AppConfig
 
         var hotkey = HotkeyParser.NormalizeConfigString(ToggleHotkey);
 
+        var threshold = Math.Round(Math.Clamp(Sanitize(DischargeAlertThresholdWatts, 3.0), 0.5, 50.0), 2);
         return new AppConfig
         {
             Language = lang,
@@ -113,11 +118,13 @@ public sealed class AppConfig
             PdLimitWatts = Math.Round(Math.Clamp(Sanitize(PdLimitWatts, 65.0), 10.0, 300.0), 1),
             RefreshIntervalSeconds = Math.Round(Math.Clamp(Sanitize(RefreshIntervalSeconds, 2.0), 1.0, 5.0), 2),
             SmoothingWindowSeconds = Math.Round(Math.Clamp(Sanitize(SmoothingWindowSeconds, 6.0), 0.0, 20.0), 1),
-            DischargeAlertThresholdWatts = Math.Round(Math.Clamp(Sanitize(DischargeAlertThresholdWatts, 3.0), 0.5, 50.0), 2),
+            DischargeAlertThresholdWatts = threshold,
             DischargeAlertDelaySeconds = Math.Round(Math.Clamp(Sanitize(DischargeAlertDelaySeconds, 15.0), 3.0, 300.0), 1),
-            BatteryBalanceDeadbandWatts = Math.Round(Math.Clamp(Sanitize(BatteryBalanceDeadbandWatts, 0.5), 0.1, 5.0), 2),
+            BatteryBalanceDeadbandWatts = Math.Round(Math.Clamp(Sanitize(BatteryBalanceDeadbandWatts, 0.5), 0.1, Math.Min(5, threshold)), 2),
             OverlayLeft = OverlayLeft is { } l && double.IsFinite(l) ? Math.Round(l, 1) : null,
             OverlayTop = OverlayTop is { } t && double.IsFinite(t) ? Math.Round(t, 1) : null,
+            OverlayPixelLeft = OverlayPixelLeft,
+            OverlayPixelTop = OverlayPixelTop,
             OverlayOpacity = Math.Round(Math.Clamp(Sanitize(OverlayOpacity, 0.88), 0.35, 1.0), 2),
             OverlayScale = scale,
             ShowComponentBreakdown = ShowComponentBreakdown,

@@ -62,6 +62,73 @@ public static class Win32Interop
         public int BatteryFullLifeTime;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo
+    {
+        public int Size;
+        public RECT Bounds;
+        public RECT Work;
+        public uint Flags;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromPoint(POINT point, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);
+
+    [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
+    private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
+
+    internal static POINT FitToWorkArea(RECT area, POINT requested, int width, int height, bool snap)
+    {
+        static int Fit(int point, int start, int end, int size, bool magnet)
+        {
+            var max = Math.Max(start, end - size);
+            var p = Math.Clamp(point, start, max);
+            if (magnet && p - start <= 14) return Math.Min(max, start + 6);
+            if (magnet && max - p <= 14) return Math.Max(start, max - 6);
+            return p;
+        }
+
+        return new POINT
+        {
+            X = Fit(requested.X, area.Left, area.Right, width, snap),
+            Y = Fit(requested.Y, area.Top, area.Bottom, height, snap)
+        };
+    }
+
+    // Use physical pixels throughout, including negative coordinates on mixed-DPI desktops.
+    internal static void PlaceWindow(IntPtr window, POINT? cursor = null, bool snap = false,
+        POINT? saved = null, bool reset = false)
+    {
+        if (window == IntPtr.Zero || !GetWindowRect(window, out var rect)) return;
+        const uint nearest = 2;
+        var monitor = cursor.HasValue || saved.HasValue || reset
+            ? MonitorFromPoint(cursor ?? saved ?? default, nearest) : MonitorFromWindow(window, nearest);
+        var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+        if (!GetMonitorInfo(monitor, ref info)) return;
+
+        int width = rect.Right - rect.Left, height = rect.Bottom - rect.Top;
+        var target = saved ?? new POINT { X = rect.Left, Y = rect.Top };
+        if (reset)
+            target = new POINT { X = info.Work.Right - width - 18, Y = info.Work.Top + 18 };
+        else if (cursor is { } anchor)
+        {
+            target.X = anchor.X - (int)(width * 0.8);
+            target.Y = anchor.Y - height - 8;
+            if (target.Y < info.Work.Top && anchor.Y + 8 + height <= info.Work.Bottom)
+                target.Y = anchor.Y + 8;
+        }
+
+        var pos = FitToWorkArea(info.Work, target, width, height, snap);
+        if (pos.X != rect.Left || pos.Y != rect.Top)
+            SetWindowPos(window, IntPtr.Zero, pos.X, pos.Y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    internal static POINT? WindowOrigin(IntPtr window) => GetWindowRect(window, out var r)
+        ? new POINT { X = r.Left, Y = r.Top } : null;
+
     public static void ApplyOverlayWindowStyles(IntPtr hwnd, bool clickThrough)
     {
         if (hwnd == IntPtr.Zero)

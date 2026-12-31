@@ -12,42 +12,16 @@
         Foreground="#F8FAFC"
         FontFamily="Segoe UI">
 
-    <Grid Margin="18">
+    <Grid Margin="18,16,18,16">
         <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <!-- Header -->
-        <Grid Grid.Row="0" Margin="0,0,0,12">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="*" />
-            </Grid.ColumnDefinitions>
-            <Image Source="pack://application:,,,/Assets/wattpulse.ico"
-                   Width="28"
-                   Height="28"
-                   RenderOptions.BitmapScalingMode="HighQuality"
-                   VerticalAlignment="Center" />
-            <StackPanel Grid.Column="1" Margin="10,0,0,0">
-                <TextBlock x:Name="HeaderTitle"
-                           Text="Діагностика сенсорів"
-                           FontSize="16"
-                           FontWeight="Bold"
-                           Foreground="#F8FAFC" />
-                <TextBlock x:Name="ConfigPathText"
-                           Margin="0,2,0,0"
-                           FontSize="11"
-                           Foreground="#7D8FA9"
-                           TextTrimming="CharacterEllipsis" />
-            </StackPanel>
-        </Grid>
-
         <!-- 4 Status Badges -->
-        <Grid Grid.Row="1" Margin="0,0,0,12">
+        <Grid Grid.Row="0" Margin="0,0,0,12">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="8" />
@@ -89,7 +63,7 @@
 
         <!-- PawnIO Notice -->
         <Border x:Name="PawnIoWarningBox"
-                Grid.Row="2"
+                Grid.Row="1"
                 Visibility="Collapsed"
                 Background="#342012"
                 BorderBrush="#F59E0B"
@@ -116,12 +90,14 @@
             </Grid>
         </Border>
 
-        <!-- Sensors DataGrid -->
-        <Border Grid.Row="3" CornerRadius="9" BorderBrush="#23324D" BorderThickness="1" ClipToBounds="True">
+        <!-- Sensors DataGrid (CanContentScroll=False + PreviewMouseWheel for smooth Precision Touchpad) -->
+        <Border Grid.Row="2" CornerRadius="9" BorderBrush="#23324D" BorderThickness="1" ClipToBounds="True">
             <DataGrid x:Name="SensorsGrid"
                       AutoGenerateColumns="False"
                       IsReadOnly="True"
                       CanUserAddRows="False"
+                      ScrollViewer.CanContentScroll="False"
+                      PreviewMouseWheel="OnSensorsPreviewMouseWheel"
                       HeadersVisibility="Column"
                       GridLinesVisibility="Horizontal"
                       HorizontalGridLinesBrush="#182338"
@@ -167,7 +143,7 @@
         </Border>
 
         <!-- Footer -->
-        <Grid Grid.Row="4" Margin="0,12,0,0">
+        <Grid Grid.Row="3" Margin="0,12,0,0">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />

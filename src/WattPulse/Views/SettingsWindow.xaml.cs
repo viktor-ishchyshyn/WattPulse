@@ -1,8 +1,9 @@
-using System.Diagnostics;
+using System.ComponentModel;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Interop;
+using System.Windows.Threading;
 using WattPulse.Models;
 using WattPulse.Services;
 
@@ -14,7 +15,14 @@ public partial class SettingsWindow : Window
     private readonly StartupService _startupService;
     private readonly Func<string, bool> _applyHotkeyCallback;
     private readonly Action<bool> _autostartChanged;
+    private readonly Action<AppConfig>? _previewOverlayCallback;
+    private readonly Func<MessageBoxResult> _confirmUnsavedCallback;
+    private readonly DispatcherTimer _savedToastTimer;
 
+    private AppConfig _loaded;
+    private bool _reset;
+    private bool _initializing = true;
+    private bool _suppressClosePrompt;
     private double? _latestImpliedOffset;
     private string _selectedScale = "Normal";
     private string _selectedLanguage = "uk";
@@ -26,13 +34,24 @@ public partial class SettingsWindow : Window
         StartupService startupService,
         PowerStatus? latestStatus,
         Func<string, bool> applyHotkeyCallback,
-        Action<bool> autostartChanged)
+        Action<bool> autostartChanged,
+        Action<AppConfig>? previewOverlayCallback = null,
+        Func<MessageBoxResult>? confirmUnsavedCallback = null)
     {
         InitializeComponent();
         _configService = configService;
         _startupService = startupService;
         _applyHotkeyCallback = applyHotkeyCallback;
         _autostartChanged = autostartChanged;
+        _previewOverlayCallback = previewOverlayCallback;
+        _confirmUnsavedCallback = confirmUnsavedCallback ?? ShowUnsavedChangesDialog;
+
+        _savedToastTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.8) };
+        _savedToastTimer.Tick += (_, _) =>
+        {
+            _savedToastTimer.Stop();
+            SaveBtn.Content = T("SettingsSave");
+        };
 
         SourceInitialized += (_, _) =>
         {
@@ -40,86 +59,222 @@ public partial class SettingsWindow : Window
             Win32Interop.ApplyWindows11DarkTitleBar(hwnd);
         };
 
-        LoadFields(_configService.Current);
-        AutostartCheckBox.IsChecked = _startupService.IsEnabled();
+        Closed += (_, _) =>
+        {
+            _savedToastTimer.Stop();
+            // Revert any unsaved live visual preview back to persisted config.
+            _previewOverlayCallback?.Invoke(_configService.Current);
+        };
+
+        _loaded = _configService.Current;
+        LoadFields(_loaded);
+        UpdateAutostartCheckbox(_startupService.CachedEnabled);
         ApplyLocalizedStrings();
 
         if (latestStatus is not null)
         {
             UpdateLiveStatus(latestStatus);
         }
+
+        _initializing = false;
+        UpdateSaveButtonState();
+    }
+
+    internal bool HasUnsavedChanges
+    {
+        get
+        {
+            if (_initializing)
+            {
+                return false;
+            }
+
+            if (_reset)
+            {
+                return true;
+            }
+
+            if (_selectedLanguage != _loaded.Language ||
+                _recordedHotkey != _loaded.ToggleHotkey ||
+                _selectedScale != _loaded.OverlayScale ||
+                Math.Abs(Math.Round(OpacitySlider.Value, 2) - _loaded.OverlayOpacity) >= 0.005 ||
+                (BreakdownCheckBox.IsChecked == true) != _loaded.ShowComponentBreakdown ||
+                (SnapEdgesCheckBox.IsChecked == true) != _loaded.SnapToScreenEdges ||
+                (NotifyAlertCheckBox.IsChecked == true) != _loaded.NotifyOnDischargeAlert ||
+                (StartHiddenCheckBox.IsChecked == true) != _loaded.StartHidden)
+            {
+                return true;
+            }
+
+            if (AutostartCheckBox.IsEnabled &&
+                _startupService.CachedEnabled.HasValue &&
+                (AutostartCheckBox.IsChecked == true) != _startupService.CachedEnabled.Value)
+            {
+                return true;
+            }
+
+            if (!MatchesField(OffsetTextBox.Text, _loaded.BaseSystemOffset) ||
+                !MatchesField(PdLimitTextBox.Text, _loaded.PdLimitWatts) ||
+                !MatchesField(IntervalTextBox.Text, _loaded.RefreshIntervalSeconds) ||
+                !MatchesField(SmoothingTextBox.Text, _loaded.SmoothingWindowSeconds) ||
+                !MatchesField(AlertThresholdTextBox.Text, _loaded.DischargeAlertThresholdWatts) ||
+                !MatchesField(AlertDelayTextBox.Text, _loaded.DischargeAlertDelaySeconds))
+            {
+                return true;
+            }
+
+            return false;
+        }
+    }
+
+    private static bool MatchesField(string text, double saved)
+        => TryParseDouble(text, out var val) && Math.Abs(val - saved) < 0.001;
+
+    private void UpdateSaveButtonState()
+    {
+        if (_initializing || SaveBtn is null)
+        {
+            return;
+        }
+
+        SaveBtn.IsEnabled = HasUnsavedChanges;
+        if (HasUnsavedChanges)
+        {
+            _savedToastTimer.Stop();
+            SaveBtn.Content = T("SettingsSave");
+        }
+    }
+
+    private MessageBoxResult ShowUnsavedChangesDialog()
+        => ConfirmDialog.ShowUnsavedChanges(this, _selectedLanguage);
+
+    public void CloseWithoutPrompt()
+    {
+        _suppressClosePrompt = true;
+        Close();
+    }
+
+    protected override async void OnClosing(CancelEventArgs e)
+    {
+        base.OnClosing(e);
+
+        if (_suppressClosePrompt || !HasUnsavedChanges)
+        {
+            return;
+        }
+
+        var choice = _confirmUnsavedCallback();
+        if (choice == MessageBoxResult.Cancel)
+        {
+            e.Cancel = true;
+            return;
+        }
+
+        if (choice == MessageBoxResult.No)
+        {
+            return;
+        }
+
+        // Yes -> cancel immediate close, run async save, and close only if save succeeds.
+        e.Cancel = true;
+        if (await SaveChangesAsync() && IsLoaded)
+        {
+            _suppressClosePrompt = true;
+            Close();
+        }
     }
 
     public void UpdateLiveStatus(PowerStatus status)
     {
-        if (status.ImpliedOffsetOnBatteryWatts is { } implied && !status.IsAcOnline)
+        CalibrationHintPanel.Visibility = status.IsAcOnline == false ? Visibility.Visible : Visibility.Collapsed;
+        CalibApplyButton.IsEnabled = status.ImpliedOffsetOnBatteryWatts.HasValue;
+        if (status.ImpliedOffsetOnBatteryWatts is { } implied && status.IsAcOnline == false)
         {
             _latestImpliedOffset = implied;
             CalibrationHintText.Text = string.Format(
-                LocalizationService.T("SettingsCalibHint"),
+                T("SettingsCalibHint"),
                 implied.ToString("0.0", CultureInfo.InvariantCulture));
-            CalibrationHintPanel.Visibility = Visibility.Visible;
         }
         else
         {
             _latestImpliedOffset = null;
-            CalibrationHintPanel.Visibility = Visibility.Collapsed;
+            CalibrationHintText.Text = T("CalibWait");
         }
     }
 
-    public void UpdateAutostartCheckbox(bool enabled)
+    public void UpdateAutostartCheckbox(bool? enabled)
     {
-        AutostartCheckBox.IsChecked = enabled;
+        AutostartCheckBox.IsEnabled = enabled.HasValue;
+        AutostartCheckBox.IsChecked = enabled == true;
+        UpdateSaveButtonState();
+    }
+
+    private string T(string key) => LocalizationService.T(key, _selectedLanguage);
+
+    public void ApplyExternal(AppConfig latest)
+    {
+        // Reflect tray changes immediately unless that field has unsaved local edits.
+        if (!_reset && _selectedLanguage == _loaded.Language)
+        {
+            _selectedLanguage = latest.Language;
+            _loaded = _loaded with { Language = latest.Language };
+            UpdateLanguageButtons();
+        }
+        if (!_reset && TryParseDouble(PdLimitTextBox.Text, out var limit) && limit == _loaded.PdLimitWatts)
+        {
+            PdLimitTextBox.Text = latest.PdLimitWatts.ToString("0.#", CultureInfo.InvariantCulture);
+            _loaded = _loaded with { PdLimitWatts = latest.PdLimitWatts };
+        }
+        ApplyLocalizedStrings();
+        UpdateSaveButtonState();
     }
 
     public void ApplyLocalizedStrings()
     {
-        Title = LocalizationService.T("SettingsTitle");
-        HeaderTitle.Text = LocalizationService.T("SettingsHeader");
-        HeaderSubtitle.Text = LocalizationService.T("SettingsSubtitle");
+        Title = T("SettingsTitle");
 
-        SecPowerTitle.Text = LocalizationService.T("SettingsSecPower");
-        OffsetTitle.Text = LocalizationService.T("SettingsOffsetTitle");
-        OffsetDesc.Text = LocalizationService.T("SettingsOffsetDesc");
-        CalibApplyButton.Content = LocalizationService.T("SettingsCalibApply");
-        PdLimitTitle.Text = LocalizationService.T("SettingsPdLimitTitle");
-        PdLimitDesc.Text = LocalizationService.T("SettingsPdLimitDesc");
-        IntervalTitle.Text = LocalizationService.T("SettingsIntervalTitle");
-        IntervalDesc.Text = LocalizationService.T("SettingsIntervalDesc");
-        SmoothingTitle.Text = LocalizationService.T("SettingsSmoothingTitle");
-        SmoothingDesc.Text = LocalizationService.T("SettingsSmoothingDesc");
-        AlertThresholdTitle.Text = LocalizationService.T("SettingsAlertThresholdTitle");
-        AlertThresholdDesc.Text = LocalizationService.T("SettingsAlertThresholdDesc");
-        AlertDelayTitle.Text = LocalizationService.T("SettingsAlertDelayTitle");
-        AlertDelayDesc.Text = LocalizationService.T("SettingsAlertDelayDesc");
+        SecPowerTitle.Text = T("SettingsSecPower");
+        OffsetTitle.Text = T("SettingsOffsetTitle");
+        OffsetDesc.Text = T("SettingsOffsetDesc");
+        CalibApplyButton.Content = T("SettingsCalibApply");
+        PdLimitTitle.Text = T("SettingsPdLimitTitle");
+        PdLimitDesc.Text = T("SettingsPdLimitDesc");
+        IntervalTitle.Text = T("SettingsIntervalTitle");
+        IntervalDesc.Text = T("SettingsIntervalDesc");
+        SmoothingTitle.Text = T("SettingsSmoothingTitle");
+        SmoothingDesc.Text = T("SettingsSmoothingDesc");
+        AlertThresholdTitle.Text = T("SettingsAlertThresholdTitle");
+        AlertThresholdDesc.Text = T("SettingsAlertThresholdDesc");
+        AlertDelayTitle.Text = T("SettingsAlertDelayTitle");
+        AlertDelayDesc.Text = T("SettingsAlertDelayDesc");
 
-        SecOverlayTitle.Text = LocalizationService.T("SettingsSecOverlay");
-        HotkeyTitle.Text = LocalizationService.T("SettingsHotkeyTitle");
-        HotkeyDesc.Text = LocalizationService.T("SettingsHotkeyDesc");
-        HotkeyClearBtn.Content = LocalizationService.T("SettingsHotkeyClear");
-        ScaleTitle.Text = LocalizationService.T("SettingsScaleTitle");
-        ScaleCompactBtn.Content = LocalizationService.T("SettingsScaleCompact");
-        ScaleNormalBtn.Content = LocalizationService.T("SettingsScaleNormal");
-        ScaleLargeBtn.Content = LocalizationService.T("SettingsScaleLarge");
-        OpacityTitle.Text = LocalizationService.T("SettingsOpacityTitle");
-        BreakdownCheckBox.Content = LocalizationService.T("SettingsBreakdown");
-        SnapEdgesCheckBox.Content = LocalizationService.T("SettingsSnapEdges");
-        NotifyAlertCheckBox.Content = LocalizationService.T("SettingsNotifyAlert");
+        SecOverlayTitle.Text = T("SettingsSecOverlay");
+        HotkeyTitle.Text = T("SettingsHotkeyTitle");
+        HotkeyDesc.Text = T("SettingsHotkeyDesc");
+        HotkeyClearBtn.Content = T("SettingsHotkeyClear");
+        ScaleTitle.Text = T("SettingsScaleTitle");
+        ScaleCompactBtn.Content = T("SettingsScaleCompact");
+        ScaleNormalBtn.Content = T("SettingsScaleNormal");
+        ScaleLargeBtn.Content = T("SettingsScaleLarge");
+        OpacityTitle.Text = T("SettingsOpacityTitle");
+        BreakdownCheckBox.Content = T("SettingsBreakdown");
+        SnapEdgesCheckBox.Content = T("SettingsSnapEdges");
+        NotifyAlertCheckBox.Content = T("SettingsNotifyAlert");
 
-        SecGeneralTitle.Text = LocalizationService.T("SettingsSecGeneral");
-        LanguageTitle.Text = LocalizationService.T("SettingsLanguageTitle");
-        StartHiddenCheckBox.Content = LocalizationService.T("SettingsStartHidden");
-        AutostartCheckBox.Content = LocalizationService.T("SettingsAutostart");
+        SecGeneralTitle.Text = T("SettingsSecGeneral");
+        LanguageTitle.Text = T("SettingsLanguageTitle");
+        StartHiddenCheckBox.Content = T("SettingsStartHidden");
+        AutostartCheckBox.Content = T("SettingsAutostart");
 
-        OpenConfigBtn.Content = LocalizationService.T("SettingsOpenConfig");
-        ResetBtn.Content = LocalizationService.T("SettingsReset");
-        CancelBtn.Content = LocalizationService.T("SettingsCancel");
-        SaveBtn.Content = LocalizationService.T("SettingsSave");
+        ResetBtn.Content = T("SettingsReset");
+        CancelBtn.Content = T("SettingsClose");
+        SaveBtn.Content = _savedToastTimer.IsEnabled ? "✓ " + T("SettingsSavedToast") : T("SettingsSave");
 
+        CalibrationHintText.Text = T("CalibWait");
         if (_latestImpliedOffset is { } implied)
         {
             CalibrationHintText.Text = string.Format(
-                LocalizationService.T("SettingsCalibHint"),
+                T("SettingsCalibHint"),
                 implied.ToString("0.0", CultureInfo.InvariantCulture));
         }
 
@@ -180,7 +335,7 @@ public partial class SettingsWindow : Window
     {
         if (_isRecordingHotkey)
         {
-            HotkeyRecorderBox.Text = LocalizationService.T("SettingsHotkeyPressPrompt");
+            HotkeyRecorderBox.Text = T("SettingsHotkeyPressPrompt");
             return;
         }
 
@@ -190,7 +345,7 @@ public partial class SettingsWindow : Window
         }
         else
         {
-            HotkeyRecorderBox.Text = LocalizationService.T("TrayDisabled");
+            HotkeyRecorderBox.Text = T("TrayDisabled");
         }
     }
 
@@ -203,6 +358,7 @@ public partial class SettingsWindow : Window
 
         PdLimitTextBox.Text = preset.ToString("0", CultureInfo.InvariantCulture);
         UpdatePdPresetChips(preset);
+        UpdateSaveButtonState();
     }
 
     private void OnPdLimitTextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
@@ -211,7 +367,15 @@ public partial class SettingsWindow : Window
         {
             UpdatePdPresetChips(val);
         }
+
+        UpdateSaveButtonState();
     }
+
+    private void OnFieldEdited(object sender, System.Windows.Controls.TextChangedEventArgs e)
+        => UpdateSaveButtonState();
+
+    private void OnOptionToggled(object sender, RoutedEventArgs e)
+        => UpdateSaveButtonState();
 
     private void OnScaleClick(object sender, RoutedEventArgs e)
     {
@@ -219,6 +383,48 @@ public partial class SettingsWindow : Window
             : sender == ScaleLargeBtn ? "Large"
             : "Normal";
         UpdateScaleButtons();
+        EmitLiveVisualPreview();
+        UpdateSaveButtonState();
+    }
+
+    private void OnVisualOptionClick(object sender, RoutedEventArgs e)
+    {
+        EmitLiveVisualPreview();
+        UpdateSaveButtonState();
+    }
+
+    private void EmitLiveVisualPreview()
+    {
+        if (_initializing || _previewOverlayCallback is null)
+        {
+            return;
+        }
+
+        var preview = _configService.Current with
+        {
+            OverlayScale = _selectedScale,
+            OverlayOpacity = Math.Round(OpacitySlider.Value, 2),
+            ShowComponentBreakdown = BreakdownCheckBox.IsChecked == true
+        };
+        _previewOverlayCallback(preview.Normalize());
+    }
+
+    private void OnSettingsPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        // Smooth pixel-based scroll that tames high-frequency Precision Touchpad deltas
+        // while keeping standard mouse wheel detents (120 delta = 42 px) crisp.
+        if (SettingsScrollViewer.ScrollableHeight <= 0)
+        {
+            return;
+        }
+
+        var deltaPixels = -(e.Delta / 120.0) * 42.0;
+        var nextOffset = Math.Clamp(
+            SettingsScrollViewer.VerticalOffset + deltaPixels,
+            0.0,
+            SettingsScrollViewer.ScrollableHeight);
+        SettingsScrollViewer.ScrollToVerticalOffset(nextOffset);
+        e.Handled = true;
     }
 
     private void OnLanguageClick(object sender, RoutedEventArgs e)
@@ -227,8 +433,8 @@ public partial class SettingsWindow : Window
         UpdateLanguageButtons();
 
         // Preview selected language live in the dialog right away.
-        LocalizationService.CurrentLanguage = _selectedLanguage;
         ApplyLocalizedStrings();
+        UpdateSaveButtonState();
     }
 
     private void OnHotkeyBoxGotFocus(object sender, KeyboardFocusChangedEventArgs e)
@@ -261,6 +467,7 @@ public partial class SettingsWindow : Window
             Keyboard.ClearFocus();
             UpdateHotkeyBoxText();
             HideError();
+            UpdateSaveButtonState();
             return;
         }
 
@@ -277,10 +484,11 @@ public partial class SettingsWindow : Window
             Keyboard.ClearFocus();
             UpdateHotkeyBoxText();
             HideError();
+            UpdateSaveButtonState();
         }
         else
         {
-            ShowError(LocalizationService.T("ValHotkeyInvalid"));
+            ShowError(T("ValHotkeyInvalid"));
         }
     }
 
@@ -291,6 +499,7 @@ public partial class SettingsWindow : Window
         Keyboard.ClearFocus();
         UpdateHotkeyBoxText();
         HideError();
+        UpdateSaveButtonState();
     }
 
     private void OnOpacitySliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -299,6 +508,9 @@ public partial class SettingsWindow : Window
         {
             OpacityValueText.Text = $"{Math.Round(e.NewValue * 100)}%";
         }
+
+        EmitLiveVisualPreview();
+        UpdateSaveButtonState();
     }
 
     private void OnApplyCalibratedOffsetClick(object sender, RoutedEventArgs e)
@@ -306,22 +518,7 @@ public partial class SettingsWindow : Window
         if (_latestImpliedOffset is { } implied)
         {
             OffsetTextBox.Text = implied.ToString("0.0", CultureInfo.InvariantCulture);
-        }
-    }
-
-    private void OnOpenConfigClick(object sender, RoutedEventArgs e)
-    {
-        try
-        {
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = _configService.ConfigFilePath,
-                UseShellExecute = true
-            });
-        }
-        catch (Exception ex)
-        {
-            ShowError(string.Format(LocalizationService.T("ErrOpenConfig"), ex.Message));
+            UpdateSaveButtonState();
         }
     }
 
@@ -329,100 +526,133 @@ public partial class SettingsWindow : Window
     {
         var defaults = new AppConfig().Normalize();
         defaults.Language = _selectedLanguage;
+        _reset = true;
         LoadFields(defaults);
         HideError();
+        EmitLiveVisualPreview();
+        UpdateSaveButtonState();
     }
 
     private void OnCancelClick(object sender, RoutedEventArgs e)
     {
-        // Restore active saved language if user previewed another without saving.
-        LocalizationService.CurrentLanguage = _configService.Current.Language;
         Close();
     }
 
-    private void OnSaveClick(object sender, RoutedEventArgs e)
+    private async void OnSaveClick(object sender, RoutedEventArgs e)
+    {
+        await SaveChangesAsync();
+    }
+
+    private async Task<bool> SaveChangesAsync()
     {
         HideError();
 
         if (!TryParseDouble(OffsetTextBox.Text, out var offset) || offset < 0 || offset > 100)
         {
-            ShowError(LocalizationService.T("ValOffset"));
-            return;
+            ShowError(T("ValOffset"));
+            return false;
         }
 
         if (!TryParseDouble(PdLimitTextBox.Text, out var pdLimit) || pdLimit < 10 || pdLimit > 300)
         {
-            ShowError(LocalizationService.T("ValPdLimit"));
-            return;
+            ShowError(T("ValPdLimit"));
+            return false;
         }
 
         if (!TryParseDouble(IntervalTextBox.Text, out var interval) || interval < 1 || interval > 5)
         {
-            ShowError(LocalizationService.T("ValInterval"));
-            return;
+            ShowError(T("ValInterval"));
+            return false;
         }
 
         if (!TryParseDouble(SmoothingTextBox.Text, out var smoothing) || smoothing < 0 || smoothing > 20)
         {
-            ShowError(LocalizationService.T("ValSmoothing"));
-            return;
+            ShowError(T("ValSmoothing"));
+            return false;
         }
 
         if (!TryParseDouble(AlertThresholdTextBox.Text, out var alertThreshold) || alertThreshold < 0.5 || alertThreshold > 50)
         {
-            ShowError(LocalizationService.T("ValAlertThreshold"));
-            return;
+            ShowError(T("ValAlertThreshold"));
+            return false;
         }
 
         if (!TryParseDouble(AlertDelayTextBox.Text, out var alertDelay) || alertDelay < 3 || alertDelay > 300)
         {
-            ShowError(LocalizationService.T("ValAlertDelay"));
-            return;
+            ShowError(T("ValAlertDelay"));
+            return false;
         }
 
-        var hotkeyOk = _applyHotkeyCallback(_recordedHotkey);
-        if (!hotkeyOk)
+        var previous = _configService.Current;
+        var updated = previous with { };
+        TField Merge<TField>(TField field, TField initial, TField latest) =>
+            _reset || !EqualityComparer<TField>.Default.Equals(field, initial) ? field : latest;
+
+        updated.Language = Merge(_selectedLanguage, _loaded.Language, previous.Language);
+        updated.ToggleHotkey = Merge(_recordedHotkey, _loaded.ToggleHotkey, previous.ToggleHotkey);
+        updated.BaseSystemOffset = Merge(offset, _loaded.BaseSystemOffset, previous.BaseSystemOffset);
+        updated.PdLimitWatts = Merge(pdLimit, _loaded.PdLimitWatts, previous.PdLimitWatts);
+        updated.RefreshIntervalSeconds = Merge(interval, _loaded.RefreshIntervalSeconds, previous.RefreshIntervalSeconds);
+        updated.SmoothingWindowSeconds = Merge(smoothing, _loaded.SmoothingWindowSeconds, previous.SmoothingWindowSeconds);
+        updated.DischargeAlertThresholdWatts = Merge(alertThreshold, _loaded.DischargeAlertThresholdWatts, previous.DischargeAlertThresholdWatts);
+        updated.DischargeAlertDelaySeconds = Merge(alertDelay, _loaded.DischargeAlertDelaySeconds, previous.DischargeAlertDelaySeconds);
+        updated.OverlayOpacity = Merge(Math.Round(OpacitySlider.Value, 2), _loaded.OverlayOpacity, previous.OverlayOpacity);
+        updated.OverlayScale = Merge(_selectedScale, _loaded.OverlayScale, previous.OverlayScale);
+        updated.ShowComponentBreakdown = Merge(BreakdownCheckBox.IsChecked == true, _loaded.ShowComponentBreakdown, previous.ShowComponentBreakdown);
+        updated.SnapToScreenEdges = Merge(SnapEdgesCheckBox.IsChecked == true, _loaded.SnapToScreenEdges, previous.SnapToScreenEdges);
+        updated.NotifyOnDischargeAlert = Merge(NotifyAlertCheckBox.IsChecked == true, _loaded.NotifyOnDischargeAlert, previous.NotifyOnDischargeAlert);
+        updated.StartHidden = Merge(StartHiddenCheckBox.IsChecked == true, _loaded.StartHidden, previous.StartHidden);
+
+        if (!_applyHotkeyCallback(updated.ToggleHotkey))
         {
-            HotkeyParser.TryParse(_recordedHotkey, out var conflictBinding);
-            ShowError(string.Format(LocalizationService.T("ValHotkeyBusy"), conflictBinding.DisplayText));
-            return;
+            HotkeyParser.TryParse(updated.ToggleHotkey, out var conflictBinding);
+            ShowError(string.Format(T("ValHotkeyBusy"), conflictBinding.DisplayText));
+            return false;
         }
 
-        var updated = _configService.Current.Normalize();
-        updated.Language = _selectedLanguage;
-        updated.ToggleHotkey = _recordedHotkey;
-        updated.BaseSystemOffset = offset;
-        updated.PdLimitWatts = pdLimit;
-        updated.RefreshIntervalSeconds = interval;
-        updated.SmoothingWindowSeconds = smoothing;
-        updated.DischargeAlertThresholdWatts = alertThreshold;
-        updated.DischargeAlertDelaySeconds = alertDelay;
-        updated.OverlayOpacity = OpacitySlider.Value;
-        updated.OverlayScale = _selectedScale;
-        updated.ShowComponentBreakdown = BreakdownCheckBox.IsChecked == true;
-        updated.SnapToScreenEdges = SnapEdgesCheckBox.IsChecked == true;
-        updated.NotifyOnDischargeAlert = NotifyAlertCheckBox.IsChecked == true;
-        updated.StartHidden = StartHiddenCheckBox.IsChecked == true;
-
-        _configService.Save(updated);
-
-        var wantAutostart = AutostartCheckBox.IsChecked == true;
-        var currentAutostart = _startupService.IsEnabled();
-        if (wantAutostart != currentAutostart)
+        try
         {
-            var (success, error) = _startupService.SetEnabled(wantAutostart);
-            var actualState = _startupService.IsEnabled();
-            _autostartChanged(actualState);
+            _configService.Save(updated);
+            _loaded = updated.Normalize();
+            _reset = false;
+            _initializing = true;
+            LoadFields(_loaded);
+            _initializing = false;
+        }
+        catch (Exception ex)
+        {
+            _applyHotkeyCallback(previous.ToggleHotkey);
+            AppLog.Warn("Settings save failed.", ex);
+            ShowError($"{T("SaveError")}. {ex.Message}");
+            return false;
+        }
 
-            if (!success && !string.IsNullOrWhiteSpace(error))
+        var wanted = AutostartCheckBox.IsChecked == true;
+        if (AutostartCheckBox.IsEnabled && _startupService.CachedEnabled != wanted)
+        {
+            IsEnabled = false;
+            var (success, error) = await Task.Run(() => _startupService.SetEnabled(wanted));
+            IsEnabled = true;
+            if (!IsLoaded) return false;
+            UpdateAutostartCheckbox(_startupService.CachedEnabled);
+            _autostartChanged(_startupService.CachedEnabled == true);
+            if (!success)
             {
-                AutostartCheckBox.IsChecked = actualState;
-                ShowError(error);
-                return;
+                ShowError(error ?? T("SaveError"));
+                return false;
             }
         }
 
-        Close();
+        UpdateSaveButtonState();
+        ShowSavedToast();
+        return true;
+    }
+
+    private void ShowSavedToast()
+    {
+        SaveBtn.Content = "✓ " + T("SettingsSavedToast");
+        _savedToastTimer.Stop();
+        _savedToastTimer.Start();
     }
 
     private void ShowError(string message)

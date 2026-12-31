@@ -14,6 +14,10 @@ public sealed record HardwareSnapshot
 
     public double? GpuPowerWatts { get; init; }
     public string? GpuSensorSource { get; init; }
+    // An integrated-only machine has no separate GPU term. A missing dGPU sample is different.
+    public bool RequiresGpuPower { get; init; } = true;
+    public string? BatterySetId { get; init; }
+    public BatteryFlowState BatteryDirectionHint { get; init; }
 
     public double? BatteryChargeRateWatts { get; init; }
     public double? BatteryDischargeRateWatts { get; init; }
@@ -27,8 +31,6 @@ public sealed record HardwareSnapshot
     /// </summary>
     public int? WindowsEstimatedRunTimeSeconds { get; init; }
 
-    public bool IsCpuSensorAvailable => CpuPowerWatts.HasValue;
-    public bool IsGpuSensorAvailable => GpuPowerWatts.HasValue;
-    public bool IsBatterySensorAvailable =>
-        BatteryChargeRateWatts.HasValue || BatteryDischargeRateWatts.HasValue || BatteryLevelPercent.HasValue;
+    public bool IsCpuSensorAvailable => CpuPowerWatts is > 0 and < double.PositiveInfinity;
+    public bool IsGpuSensorAvailable => GpuPowerWatts is >= 0 and < double.PositiveInfinity;
 }

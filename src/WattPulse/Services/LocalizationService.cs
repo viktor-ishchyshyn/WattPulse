@@ -22,9 +22,9 @@ public static class LocalizationService
 
     public static event EventHandler? LanguageChanged;
 
-    public static string T(string key)
+    public static string T(string key, string? language = null)
     {
-        var table = _language == "en" ? En : Uk;
+        var table = (language ?? _language) == "en" ? En : Uk;
         if (table.TryGetValue(key, out var text))
         {
             return text;
@@ -42,18 +42,27 @@ public static class LocalizationService
         ["PawnIoBalloonTitle"] = "WattPulse — потрібний PawnIO для CPU",
         ["PawnIoBalloonBody"] = "Для зчитування CPU Package Power встановіть підписаний драйвер PawnIO (pawnio.eu). GPU та батарея працюють одразу.",
         ["DischargeAlertBalloonTitle"] = "WattPulse — Батарея розряджається на живленні",
-        ["DischargeAlertBalloonBody"] = "Споживання перевищує ліміт зарядки/павербанка ({0} W). Залишилось приблизно {1}.",
+        ["DischargeAlertBalloonBody"] = "Батарея продовжує розряджатися із підключеним живленням.",
         ["AutostartTitle"] = "WattPulse — Автозапуск",
 
         // Overlay HUD
-        ["HudInputPd"] = "Вхід (PD):",
+        ["HudInputPd"] = "Вхід (AC/PD):",
         ["HudSystem"] = "Система:",
         ["HudBattery"] = "Батарея:",
         ["HudBatteryOnly"] = "0 W (АКБ)",
         ["HudBreakdownBatterySource"] = "за АКБ",
-        ["HudAlertWithEta"] = "Розряд на PD • {0}",
-        ["HudAlertNoEta"] = "Розряд на живленні PD",
-        ["HudPawnIoHint"] = "CPU — (потрібен PawnIO)",
+        ["HudAlertWithEta"] = "Розряд • {0}",
+        ["HudAlertNoEta"] = "Розряд на живленні",
+        ["PowerUnknown"] = "Джерело живлення невідоме",
+        ["NoCpu"] = "Немає даних CPU • перевірте PawnIO",
+        ["NoGpu"] = "Немає даних GPU",
+        ["NoBatteryRate"] = "Потужність батареї невідома",
+        ["UncertainInput"] = "Неузгоджені показники живлення",
+        ["Remaining"] = "Залишилось",
+        ["CalibWait"] = "Для калібрування потрібно 15–20 с стабільного навантаження та дані всіх датчиків.",
+        ["SaveError"] = "Не вдалося зберегти налаштування",
+        ["ConfigRecovered"] = "Налаштування пошкоджено. Копію збережено поруч із config.json.",
+        ["PowerError"] = "Помилка моніторингу. Подробиці в журналі WattPulse.",
         ["HudDragHintAlt"] = "Перетягніть оверлей",
         ["HudDragHintManual"] = "Перетягніть • ПКМ — зафіксувати",
 
@@ -64,7 +73,7 @@ public static class LocalizationService
         ["TrayTooltipBat"] = "АКБ",
         ["TraySubtitleAc"] = "Живлення підключено (AC / PD)",
         ["TraySubtitleBat"] = "Робота від акумулятора",
-        ["TrayCardPd"] = "Вхід PD",
+        ["TrayCardPd"] = "Вхід AC/PD",
         ["TrayCardSystem"] = "Система",
         ["TrayCardBattery"] = "Батарея",
         ["TrayShowOverlay"] = "Показувати оверлей",
@@ -80,19 +89,17 @@ public static class LocalizationService
 
         // Settings Window
         ["SettingsTitle"] = "WattPulse — Налаштування",
-        ["SettingsHeader"] = "Налаштування",
-        ["SettingsSubtitle"] = "Зміни зберігаються у config.json та застосовуються миттєво.",
         ["SettingsSecPower"] = "Живлення та калібрування",
         ["SettingsOffsetTitle"] = "BaseSystemOffset (Вт)",
         ["SettingsOffsetDesc"] = "Екран, SSD, кулери, RAM та втрати VRM",
-        ["SettingsCalibHint"] = "Зараз від батареї: виміряний offset ≈ {0} Вт (екран + SSD + VRM).",
+        ["SettingsCalibHint"] = "За стабільного навантаження поправка ≈ {0} Вт.",
         ["SettingsCalibApply"] = "Підставити",
         ["SettingsPdLimitTitle"] = "Ліміт порту USB-C PD / БЖ (Вт)",
-        ["SettingsPdLimitDesc"] = "Підсвічувати «Вхід (PD)» при наближенні до ліміту",
+        ["SettingsPdLimitDesc"] = "Підсвічувати «Вхід (AC/PD)» при наближенні до ліміту",
         ["SettingsIntervalTitle"] = "Інтервал оновлення (сек)",
         ["SettingsIntervalDesc"] = "Від 1 до 5 секунд (рекомендовано 2 с)",
-        ["SettingsSmoothingTitle"] = "Згладжування CPU / GPU (сек)",
-        ["SettingsSmoothingDesc"] = "Синхронізує піки з контролером батареї (0 = миттєво)",
+        ["SettingsSmoothingTitle"] = "Згладжування потужності (сек)",
+        ["SettingsSmoothingDesc"] = "Усереднення показників на живленні (0 = миттєво)",
         ["SettingsAlertThresholdTitle"] = "Поріг розряду на живленні (Вт)",
         ["SettingsAlertThresholdDesc"] = "Реагує, коли батарея сідає швидше за поріг",
         ["SettingsAlertDelayTitle"] = "Затримка червоної рамки (сек)",
@@ -114,10 +121,14 @@ public static class LocalizationService
         ["SettingsLanguageTitle"] = "Мова інтерфейсу",
         ["SettingsStartHidden"] = "Запускати згорнутим у трей (приховати оверлей при старті)",
         ["SettingsAutostart"] = "Автозапуск із Windows (Планувальник завдань, без UAC)",
-        ["SettingsOpenConfig"] = "config.json",
         ["SettingsReset"] = "Скинути",
+        ["SettingsClose"] = "Закрити",
         ["SettingsCancel"] = "Скасувати",
         ["SettingsSave"] = "Зберегти",
+        ["SettingsSavedToast"] = "Збережено",
+        ["SettingsDiscard"] = "Не зберігати",
+        ["SettingsUnsavedTitle"] = "Зберегти зміни?",
+        ["SettingsUnsavedPrompt"] = "У вас є незбережені зміни. Зберегти їх перед закриттям?",
 
         // Settings Validation
         ["ValOffset"] = "BaseSystemOffset має бути числом від 0 до 100 Вт.",
@@ -128,11 +139,9 @@ public static class LocalizationService
         ["ValAlertDelay"] = "Затримка попередження має бути від 3 до 300 секунд.",
         ["ValHotkeyInvalid"] = "Некоректна комбінація. Додайте Ctrl, Alt, Shift або Win (або F1–F12).",
         ["ValHotkeyBusy"] = "Комбінація {0} зайнята іншою програмою — оберіть іншу.",
-        ["ErrOpenConfig"] = "Не вдалося відкрити config.json: {0}",
 
         // Diagnostics Window
         ["DiagTitle"] = "WattPulse — Діагностика сенсорів",
-        ["DiagHeader"] = "Діагностика сенсорів",
         ["DiagBadgeAdmin"] = "Права",
         ["DiagAdminYes"] = "Адміністратор",
         ["DiagAdminNo"] = "Обмежені",
@@ -141,7 +150,6 @@ public static class LocalizationService
         ["DiagBadgeHotkey"] = "Клавіша",
         ["DiagHotkeyBusy"] = "Зайнята",
         ["DiagBadgeRam"] = "Пам'ять",
-        ["DiagConfigLabel"] = "Конфіг: {0}",
         ["DiagPawnIoWarn"] = "Драйвер PawnIO не встановлено. LibreHardwareMonitor 0.9.6 використовує підписаний PawnIO замість WinRing0 для читання Intel CPU Package Power (GPU та батарея працюють без нього).",
         ["DiagOpenPawnIo"] = "Відкрити pawnio.eu",
         ["DiagColType"] = "Тип",
@@ -151,8 +159,8 @@ public static class LocalizationService
         ["DiagColValue"] = "Значення",
         ["DiagRefresh"] = "Оновити",
         ["DiagCopy"] = "Копіювати звіт",
-        ["DiagClose"] = "Закрити",
-        ["DiagCopied"] = "Діагностичний звіт скопійовано в буфер обміну."
+        ["DiagCopiedShort"] = "Скопійовано",
+        ["DiagClose"] = "Закрити"
     };
 
     private static readonly Dictionary<string, string> En = new(StringComparer.Ordinal)
@@ -164,18 +172,27 @@ public static class LocalizationService
         ["PawnIoBalloonTitle"] = "WattPulse — PawnIO Needed for CPU",
         ["PawnIoBalloonBody"] = "Install the signed PawnIO driver (pawnio.eu) to read Intel CPU Package Power. GPU and battery work right away.",
         ["DischargeAlertBalloonTitle"] = "WattPulse — Battery Draining on Power",
-        ["DischargeAlertBalloonBody"] = "System load exceeds charger/power bank limit ({0} W). Est. remaining: {1}.",
+        ["DischargeAlertBalloonBody"] = "The battery is still draining with external power connected.",
         ["AutostartTitle"] = "WattPulse — Autostart",
 
         // Overlay HUD
-        ["HudInputPd"] = "Input (PD):",
+        ["HudInputPd"] = "Input (AC/PD):",
         ["HudSystem"] = "System:",
         ["HudBattery"] = "Battery:",
         ["HudBatteryOnly"] = "0 W (Bat)",
         ["HudBreakdownBatterySource"] = "via EC",
-        ["HudAlertWithEta"] = "Draining on PD • {0}",
-        ["HudAlertNoEta"] = "Draining on PD power",
-        ["HudPawnIoHint"] = "CPU — (PawnIO needed)",
+        ["HudAlertWithEta"] = "Draining • {0}",
+        ["HudAlertNoEta"] = "Draining on external power",
+        ["PowerUnknown"] = "Power source unknown",
+        ["NoCpu"] = "CPU unavailable • check PawnIO",
+        ["NoGpu"] = "GPU power unavailable",
+        ["NoBatteryRate"] = "Battery power unavailable",
+        ["UncertainInput"] = "Inconsistent power readings",
+        ["Remaining"] = "Remaining",
+        ["CalibWait"] = "Calibration requires 15–20 s of stable load and complete sensor readings.",
+        ["SaveError"] = "Could not save settings",
+        ["ConfigRecovered"] = "Invalid settings. A backup was saved next to config.json.",
+        ["PowerError"] = "Monitoring error. See the WattPulse log for details.",
         ["HudDragHintAlt"] = "Drag overlay to move",
         ["HudDragHintManual"] = "Drag to move • Right-click to lock",
 
@@ -186,7 +203,7 @@ public static class LocalizationService
         ["TrayTooltipBat"] = "Bat",
         ["TraySubtitleAc"] = "External Power Connected (AC / PD)",
         ["TraySubtitleBat"] = "Running on Battery",
-        ["TrayCardPd"] = "PD Input",
+        ["TrayCardPd"] = "AC/PD Input",
         ["TrayCardSystem"] = "System",
         ["TrayCardBattery"] = "Battery",
         ["TrayShowOverlay"] = "Show Overlay",
@@ -202,19 +219,17 @@ public static class LocalizationService
 
         // Settings Window
         ["SettingsTitle"] = "WattPulse — Settings",
-        ["SettingsHeader"] = "Settings",
-        ["SettingsSubtitle"] = "Changes are saved to config.json and applied immediately.",
         ["SettingsSecPower"] = "Power & Calibration",
         ["SettingsOffsetTitle"] = "BaseSystemOffset (W)",
         ["SettingsOffsetDesc"] = "Display, SSD, fans, RAM, and VRM conversion losses",
-        ["SettingsCalibHint"] = "On battery now: measured offset ≈ {0} W (display + SSD + VRM).",
+        ["SettingsCalibHint"] = "Stable on-battery offset ≈ {0} W.",
         ["SettingsCalibApply"] = "Apply",
         ["SettingsPdLimitTitle"] = "USB-C PD / Charger Limit (W)",
-        ["SettingsPdLimitDesc"] = "Highlight PD Input when approaching this wattage",
+        ["SettingsPdLimitDesc"] = "Highlight AC/PD Input when approaching this wattage",
         ["SettingsIntervalTitle"] = "Polling Interval (sec)",
         ["SettingsIntervalDesc"] = "1 to 5 seconds (2 s recommended)",
-        ["SettingsSmoothingTitle"] = "CPU / GPU Smoothing (sec)",
-        ["SettingsSmoothingDesc"] = "Aligns fast spikes with battery EC updates (0 = instant)",
+        ["SettingsSmoothingTitle"] = "Power Smoothing (sec)",
+        ["SettingsSmoothingDesc"] = "Power averaging on external power (0 = instant)",
         ["SettingsAlertThresholdTitle"] = "Drain Alert Threshold (W)",
         ["SettingsAlertThresholdDesc"] = "Triggers when battery drains faster than this on AC/PD",
         ["SettingsAlertDelayTitle"] = "Red Alert Delay (sec)",
@@ -236,10 +251,14 @@ public static class LocalizationService
         ["SettingsLanguageTitle"] = "Interface Language",
         ["SettingsStartHidden"] = "Start minimized to tray (overlay hidden on startup)",
         ["SettingsAutostart"] = "Start with Windows (Task Scheduler, no UAC prompt)",
-        ["SettingsOpenConfig"] = "config.json",
         ["SettingsReset"] = "Reset",
+        ["SettingsClose"] = "Close",
         ["SettingsCancel"] = "Cancel",
         ["SettingsSave"] = "Save",
+        ["SettingsSavedToast"] = "Saved",
+        ["SettingsDiscard"] = "Don't Save",
+        ["SettingsUnsavedTitle"] = "Save changes?",
+        ["SettingsUnsavedPrompt"] = "You have unsaved changes. Save them before closing?",
 
         // Settings Validation
         ["ValOffset"] = "BaseSystemOffset must be a number between 0 and 100 W.",
@@ -250,11 +269,9 @@ public static class LocalizationService
         ["ValAlertDelay"] = "Alert delay must be between 3 and 300 seconds.",
         ["ValHotkeyInvalid"] = "Invalid shortcut. Use Ctrl, Alt, Shift, or Win + key (or F1–F12).",
         ["ValHotkeyBusy"] = "Shortcut {0} is already used by another app — choose another.",
-        ["ErrOpenConfig"] = "Failed to open config.json: {0}",
 
         // Diagnostics Window
         ["DiagTitle"] = "WattPulse — Sensor Diagnostics",
-        ["DiagHeader"] = "Sensor Diagnostics",
         ["DiagBadgeAdmin"] = "Privileges",
         ["DiagAdminYes"] = "Administrator",
         ["DiagAdminNo"] = "Standard",
@@ -263,7 +280,6 @@ public static class LocalizationService
         ["DiagBadgeHotkey"] = "Hotkey",
         ["DiagHotkeyBusy"] = "Conflict",
         ["DiagBadgeRam"] = "Memory",
-        ["DiagConfigLabel"] = "Config: {0}",
         ["DiagPawnIoWarn"] = "PawnIO driver is not installed. LibreHardwareMonitor 0.9.6 uses signed PawnIO instead of WinRing0 to read Intel CPU Package Power (GPU and battery work without it).",
         ["DiagOpenPawnIo"] = "Open pawnio.eu",
         ["DiagColType"] = "Type",
@@ -273,7 +289,7 @@ public static class LocalizationService
         ["DiagColValue"] = "Value",
         ["DiagRefresh"] = "Refresh",
         ["DiagCopy"] = "Copy Report",
-        ["DiagClose"] = "Close",
-        ["DiagCopied"] = "Diagnostic report copied to clipboard."
+        ["DiagCopiedShort"] = "Copied",
+        ["DiagClose"] = "Close"
     };
 }

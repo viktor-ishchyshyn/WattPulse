@@ -2,6 +2,7 @@ namespace WattPulse.Models;
 
 public enum BatteryFlowState
 {
+    Unknown,
     Charging,
     Balanced,
     Discharging
@@ -10,27 +11,29 @@ public enum BatteryFlowState
 public sealed record PowerStatus
 {
     public DateTimeOffset Timestamp { get; init; }
-    public bool IsAcOnline { get; init; }
+    public bool? IsAcOnline { get; init; }
 
     /// <summary>
     /// Estimated power drawn from USB-C PD power bank / AC adapter (W). 0 when running on battery only.
     /// </summary>
-    public double PdInputWatts { get; init; }
+    public double? PdInputWatts { get; init; }
 
     /// <summary>
     /// Total laptop consumption (W): smoothed CPU + GPU + BaseSystemOffset on AC, or EC-measured discharge rate on battery.
     /// </summary>
-    public double SystemPowerWatts { get; init; }
+    public double? SystemPowerWatts { get; init; }
 
     /// <summary>
     /// Net battery power (W): positive when charging, 0 when balanced, negative when discharging.
     /// </summary>
-    public double NetBatteryWatts { get; init; }
+    public double? NetBatteryWatts { get; init; }
+    public bool IsBatteryRateEstimated { get; init; }
 
     public BatteryFlowState BatteryState { get; init; }
 
-    public double CpuPowerWatts { get; init; }
-    public double GpuPowerWatts { get; init; }
+    public double? CpuPowerWatts { get; init; }
+    public double? GpuPowerWatts { get; init; }
+    public bool RequiresGpuPower { get; init; }
     public double ConfiguredOffsetWatts { get; init; }
 
     /// <summary>
@@ -60,13 +63,12 @@ public sealed record PowerStatus
 
     public TimeSpan? EstimatedTimeToEmpty { get; init; }
 
-    public bool IsCpuSensorAvailable { get; init; }
-    public bool IsGpuSensorAvailable { get; init; }
+    public bool IsCpuSensorAvailable => CpuPowerWatts.HasValue;
+    public bool IsGpuSensorAvailable => GpuPowerWatts.HasValue;
     public bool IsUsingBatteryMeasurementForSystem { get; init; }
 
     /// <summary>
-    /// True when the laptop's EC firmware reported positive charge rate while RemainingCapacity (mWh)
-    /// physically decreased, so WattPulse corrected the sign to discharging.
+    /// True when a reported direction was corrected using energy or external power state.
     /// </summary>
     public bool IsBatterySignCorrected { get; init; }
 }

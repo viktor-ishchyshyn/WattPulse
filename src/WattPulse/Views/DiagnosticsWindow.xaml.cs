@@ -1,8 +1,11 @@
 using System.Diagnostics;
 using System.Text;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Threading;
 using WattPulse.Services;
 
 namespace WattPulse.Views;
@@ -12,6 +15,7 @@ public partial class DiagnosticsWindow : Window
     private readonly HardwareMonitorService _hardwareService;
     private readonly string _configPath;
     private readonly Func<(HotkeyBinding Binding, bool Registered)> _hotkeyInfoProvider;
+    private readonly DispatcherTimer _copiedTimer;
     private IReadOnlyList<SensorDiagnosticEntry> _entries = Array.Empty<SensorDiagnosticEntry>();
 
     public DiagnosticsWindow(
@@ -23,6 +27,15 @@ public partial class DiagnosticsWindow : Window
         _hardwareService = hardwareService;
         _configPath = configPath;
         _hotkeyInfoProvider = hotkeyInfoProvider;
+
+        _copiedTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.8) };
+        _copiedTimer.Tick += (_, _) =>
+        {
+            _copiedTimer.Stop();
+            CopyBtn.Content = LocalizationService.T("DiagCopy");
+        };
+
+        Closed += (_, _) => _copiedTimer.Stop();
 
         SourceInitialized += (_, _) =>
         {
@@ -37,8 +50,6 @@ public partial class DiagnosticsWindow : Window
     public void ApplyLocalizedStrings()
     {
         Title = LocalizationService.T("DiagTitle");
-        HeaderTitle.Text = LocalizationService.T("DiagHeader");
-        ConfigPathText.Text = string.Format(LocalizationService.T("DiagConfigLabel"), _configPath);
 
         BadgeAdminLabel.Text = LocalizationService.T("DiagBadgeAdmin");
         BadgePawnLabel.Text = LocalizationService.T("DiagBadgePawnIo");
@@ -55,8 +66,46 @@ public partial class DiagnosticsWindow : Window
         ColValue.Header = LocalizationService.T("DiagColValue");
 
         RefreshBtn.Content = LocalizationService.T("DiagRefresh");
-        CopyBtn.Content = LocalizationService.T("DiagCopy");
+        CopyBtn.Content = _copiedTimer.IsEnabled ? "✓ " + LocalizationService.T("DiagCopiedShort") : LocalizationService.T("DiagCopy");
         CloseBtn.Content = LocalizationService.T("DiagClose");
+    }
+
+    private void OnSensorsPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        var scrollViewer = FindVisualChild<ScrollViewer>(SensorsGrid);
+        if (scrollViewer is null || scrollViewer.ScrollableHeight <= 0)
+        {
+            return;
+        }
+
+        var deltaPixels = -(e.Delta / 120.0) * 42.0;
+        var nextOffset = Math.Clamp(
+            scrollViewer.VerticalOffset + deltaPixels,
+            0.0,
+            scrollViewer.ScrollableHeight);
+        scrollViewer.ScrollToVerticalOffset(nextOffset);
+        e.Handled = true;
+    }
+
+    private static T? FindVisualChild<T>(DependencyObject parent) where T : DependencyObject
+    {
+        var count = VisualTreeHelper.GetChildrenCount(parent);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is T match)
+            {
+                return match;
+            }
+
+            var nested = FindVisualChild<T>(child);
+            if (nested is not null)
+            {
+                return nested;
+            }
+        }
+
+        return null;
     }
 
     private void RefreshData()
@@ -121,7 +170,9 @@ public partial class DiagnosticsWindow : Window
         }
 
         Clipboard.SetText(sb.ToString());
-        MessageBox.Show(LocalizationService.T("DiagCopied"), "WattPulse", MessageBoxButton.OK, MessageBoxImage.Information);
+        CopyBtn.Content = "✓ " + LocalizationService.T("DiagCopiedShort");
+        _copiedTimer.Stop();
+        _copiedTimer.Start();
     }
 
     private void OnOpenPawnIoClick(object sender, RoutedEventArgs e)

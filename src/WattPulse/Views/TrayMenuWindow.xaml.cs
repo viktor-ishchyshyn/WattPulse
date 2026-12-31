@@ -28,11 +28,16 @@ public partial class TrayMenuWindow : Window
     public event EventHandler? DiagnosticsRequested;
     public event EventHandler? ExitRequested;
 
+    private Win32Interop.POINT _anchor;
     public DateTime LastDeactivatedUtc { get; private set; } = DateTime.MinValue;
 
     public TrayMenuWindow()
     {
         InitializeComponent();
+        SizeChanged += (_, _) =>
+        {
+            if (IsVisible) Win32Interop.PlaceWindow(new WindowInteropHelper(this).Handle, _anchor);
+        };
         Deactivated += (_, _) =>
         {
             LastDeactivatedUtc = DateTime.UtcNow;
@@ -46,36 +51,16 @@ public partial class TrayMenuWindow : Window
         AppConfig config,
         bool overlayVisible,
         bool dragUnlocked,
-        bool autostartEnabled)
+        bool? autostartEnabled)
     {
         RefreshContent(status, config, overlayVisible, dragUnlocked, autostartEnabled);
 
+        _anchor = cursorPx;
         Show();
         UpdateLayout();
 
-        var source = PresentationSource.FromVisual(this);
-        var dpiX = source?.CompositionTarget?.TransformFromDevice.M11 ?? 1.0;
-        var dpiY = source?.CompositionTarget?.TransformFromDevice.M22 ?? 1.0;
-
-        var cursorX = cursorPx.X * dpiX;
-        var cursorY = cursorPx.Y * dpiY;
-
-        var workArea = SystemParameters.WorkArea;
-        var width = ActualWidth > 0 ? ActualWidth : 308;
-        var height = ActualHeight > 0 ? ActualHeight : 380;
-
-        // Place neatly above the Windows 11 taskbar anchored near the tray icon.
-        var left = Math.Clamp(cursorX - (width * 0.8), workArea.Left + 8, workArea.Right - width - 8);
-        var top = cursorY - height - 8;
-        if (top < workArea.Top + 8)
-        {
-            top = Math.Min(cursorY + 12, workArea.Bottom - height - 8);
-        }
-
-        Left = left;
-        Top = Math.Clamp(top, workArea.Top + 8, workArea.Bottom - height - 8);
-
         var hwnd = new WindowInteropHelper(this).Handle;
+        Win32Interop.PlaceWindow(hwnd, cursorPx);
         Win32Interop.SetForegroundWindow(hwnd);
         Activate();
     }
@@ -85,7 +70,7 @@ public partial class TrayMenuWindow : Window
         AppConfig config,
         bool overlayVisible,
         bool dragUnlocked,
-        bool autostartEnabled)
+        bool? autostartEnabled)
     {
         CardPdLabel.Text = LocalizationService.T("TrayCardPd");
         CardSysLabel.Text = LocalizationService.T("TrayCardSystem");
@@ -102,7 +87,8 @@ public partial class TrayMenuWindow : Window
 
         OverlayToggle.IsChecked = overlayVisible;
         DragToggle.IsChecked = dragUnlocked;
-        AutostartToggle.IsChecked = autostartEnabled;
+        AutostartToggle.IsEnabled = autostartEnabled.HasValue;
+        AutostartToggle.IsChecked = autostartEnabled == true;
 
         HotkeyParser.TryParse(config.ToggleHotkey, out var hk);
         HotkeyBadgeText.Text = hk.IsEnabled ? hk.DisplayText : LocalizationService.T("TrayDisabled");
@@ -125,47 +111,32 @@ public partial class TrayMenuWindow : Window
             return;
         }
 
-        SubtitleText.Text = status.IsAcOnline
-            ? LocalizationService.T("TraySubtitleAc")
-            : LocalizationService.T("TraySubtitleBat");
-
+        SubtitleText.Text = status.IsAcOnline switch
+        {
+            true => LocalizationService.T("TraySubtitleAc"),
+            false => LocalizationService.T("TraySubtitleBat"),
+            null => LocalizationService.T("PowerUnknown")
+        };
         BatteryBadgeText.Text = status.BatteryLevelPercent is { } pct ? $"{pct:0}%" : "—%";
-
-        if (status.IsAcOnline)
+        CardPdValue.Text = PowerDisplay.Input(status);
+        CardPdValue.Foreground = !status.PdInputWatts.HasValue || status.IsAcOnline != true
+            ? PdMutedBrush : status.IsNearPdLimit ? PdWarnBrush : PdNormalBrush;
+        CardSysValue.Text = PowerDisplay.SystemDraw(status);
+        CardBatValue.Text = PowerDisplay.Battery(status);
+        CardBatValue.Foreground = status.BatteryState switch
         {
-            CardPdValue.Text = $"~{status.PdInputWatts:0} W";
-            CardPdValue.Foreground = status.IsNearPdLimit ? PdWarnBrush : PdNormalBrush;
-        }
-        else
-        {
-            CardPdValue.Text = "0 W";
-            CardPdValue.Foreground = PdMutedBrush;
-        }
+            BatteryFlowState.Charging => ChargingBrush,
+            BatteryFlowState.Discharging => DischargingBrush,
+            BatteryFlowState.Balanced => BalancedBrush,
+            _ => PdMutedBrush
+        };
 
-        CardSysValue.Text = $"{status.SystemPowerWatts:0} W";
-
-        switch (status.BatteryState)
-        {
-            case BatteryFlowState.Charging:
-                CardBatValue.Text = $"+{status.NetBatteryWatts:0} W";
-                CardBatValue.Foreground = ChargingBrush;
-                break;
-            case BatteryFlowState.Balanced:
-                CardBatValue.Text = "0 W";
-                CardBatValue.Foreground = BalancedBrush;
-                break;
-            case BatteryFlowState.Discharging:
-                CardBatValue.Text = $"-{Math.Abs(status.NetBatteryWatts):0} W";
-                CardBatValue.Foreground = DischargingBrush;
-                break;
-        }
-
-        var cpuText = status.IsCpuSensorAvailable ? $"CPU {status.CpuPowerWatts:0} W" : "CPU —";
-        var gpuText = $"GPU {status.GpuPowerWatts:0} W";
-        var whText = status.BatteryRemainingEnergyWh is { } rem && status.BatteryFullChargedEnergyWh is { } full
-            ? $" • {rem:0.#}/{full:0.#} Wh"
-            : string.Empty;
-        DetailSummaryText.Text = $"{cpuText} • {gpuText}{whText}";
+        var wh = status.BatteryRemainingEnergyWh is { } rem && status.BatteryFullChargedEnergyWh is { } full
+            ? $" • {rem:0.#}/{full:0.#} Wh" : "";
+        var eta = status.EstimatedTimeToEmpty is { } time
+            ? $"\n{LocalizationService.T("Remaining")} {PowerCalculator.FormatTimeRemaining(time, config.Language)}" : "";
+        var warning = PowerDisplay.MissingData(status) is { } hint ? $"\n⚠ {hint}" : "";
+        DetailSummaryText.Text = $"{PowerDisplay.Components(status)}{wh}{eta}{warning}";
         DetailSummaryText.Visibility = Visibility.Visible;
     }
 

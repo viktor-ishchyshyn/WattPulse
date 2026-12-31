@@ -16,7 +16,7 @@ public sealed class ConfigService : IDisposable
 
     private readonly object _sync = new();
     private FileSystemWatcher? _watcher;
-    private DateTime _lastSelfWriteUtc = DateTime.MinValue;
+    public string? RecoveredConfigPath { get; private set; }
     private AppConfig _current = new();
 
     public string ConfigFilePath { get; }
@@ -34,7 +34,7 @@ public sealed class ConfigService : IDisposable
         {
             lock (_sync)
             {
-                return _current;
+                return _current with { };
             }
         }
     }
@@ -48,19 +48,18 @@ public sealed class ConfigService : IDisposable
                 if (File.Exists(ConfigFilePath))
                 {
                     var json = File.ReadAllText(ConfigFilePath);
-                    var loaded = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
-                    _current = (loaded ?? new AppConfig()).Normalize();
-                    return _current;
+                    _current = Parse(json);
+                    return _current with { };
                 }
             }
-            catch
+            catch (JsonException ex)
             {
-                // Corrupt or unreadable JSON falls back to defaults and re-saves a valid config.
+                PreserveInvalidFile(ex);
             }
 
             _current = new AppConfig().Normalize();
             SaveInternal(_current);
-            return _current;
+            return _current with { };
         }
     }
 
@@ -70,11 +69,18 @@ public sealed class ConfigService : IDisposable
         lock (_sync)
         {
             normalized = config.Normalize();
-            _current = normalized;
+            // A manual edit can leave a malformed file while the app is running.
+            // Preserve that edit before a tray action or window move writes new settings.
+            if (File.Exists(ConfigFilePath))
+            {
+                try { Parse(File.ReadAllText(ConfigFilePath)); }
+                catch (JsonException ex) { PreserveInvalidFile(ex); }
+            }
             SaveInternal(normalized);
+            _current = normalized;
         }
 
-        ConfigChanged?.Invoke(this, normalized);
+        ConfigChanged?.Invoke(this, normalized with { });
     }
 
     public void StartWatching()
@@ -100,43 +106,38 @@ public sealed class ConfigService : IDisposable
         _watcher.Renamed += OnFileModified;
     }
 
+    private static AppConfig Parse(string json) =>
+        (JsonSerializer.Deserialize<AppConfig>(json, JsonOptions) ?? throw new JsonException()).Normalize();
+
+    private void PreserveInvalidFile(JsonException error)
+    {
+        var backup = $"{ConfigFilePath}.{DateTime.UtcNow:yyyyMMdd-HHmmss-fffffff}.invalid";
+        File.Copy(ConfigFilePath, backup);
+        RecoveredConfigPath = backup;
+        AppLog.Warn("Invalid config, original preserved.", error);
+    }
+
     private void OnFileModified(object sender, FileSystemEventArgs e)
     {
-        if ((DateTime.UtcNow - _lastSelfWriteUtc).TotalMilliseconds < 600)
-        {
-            return;
-        }
-
-        // Brief retry loop because editors (Notepad, VS Code) may still hold the file handle momentarily.
         for (var attempt = 0; attempt < 4; attempt++)
         {
             try
             {
-                Thread.Sleep(120);
-                if (!File.Exists(ConfigFilePath))
-                {
-                    return;
-                }
-
-                var json = File.ReadAllText(ConfigFilePath);
-                var reloaded = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
-                if (reloaded is null)
-                {
-                    return;
-                }
-
-                var normalized = reloaded.Normalize();
+                Thread.Sleep(100);
+                AppConfig normalized;
                 lock (_sync)
                 {
+                    if (_watcher is null || !File.Exists(ConfigFilePath)) return;
+                    normalized = Parse(File.ReadAllText(ConfigFilePath));
+                    if (normalized == _current) return; // suppress only our own actual content
                     _current = normalized;
                 }
-
-                ConfigChanged?.Invoke(this, normalized);
+                ConfigChanged?.Invoke(this, normalized with { });
                 return;
             }
-            catch
+            catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
             {
-                // Retry on transient sharing violation or partial write.
+                if (attempt == 3) AppLog.Warn("Config reload failed. Keeping previous settings.", ex);
             }
         }
     }
@@ -144,18 +145,18 @@ public sealed class ConfigService : IDisposable
     private void SaveInternal(AppConfig config)
     {
         var directory = Path.GetDirectoryName(ConfigFilePath);
-        if (!string.IsNullOrWhiteSpace(directory))
+        if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
+
+        var temp = $"{ConfigFilePath}.{Guid.NewGuid():N}.tmp";
+        try
         {
-            Directory.CreateDirectory(directory);
+            File.WriteAllText(temp, JsonSerializer.Serialize(config, JsonOptions));
+            File.Move(temp, ConfigFilePath, overwrite: true);
         }
-
-        var json = JsonSerializer.Serialize(config, JsonOptions);
-        var tempPath = ConfigFilePath + ".tmp";
-
-        _lastSelfWriteUtc = DateTime.UtcNow;
-        File.WriteAllText(tempPath, json);
-        File.Move(tempPath, ConfigFilePath, overwrite: true);
-        _lastSelfWriteUtc = DateTime.UtcNow;
+        finally
+        {
+            if (File.Exists(temp)) File.Delete(temp);
+        }
     }
 
     internal static bool IsInstalledProgramFilesDirectory(string directoryPath)
@@ -192,7 +193,8 @@ public sealed class ConfigService : IDisposable
     {
         // Installed builds under Program Files store user config in %LocalAppData%\WattPulse
         // so upgrades/uninstalls keep user preferences cleanly separated from binaries.
-        if (IsInstalledProgramFilesDirectory(AppContext.BaseDirectory))
+        if (IsInstalledProgramFilesDirectory(AppContext.BaseDirectory) ||
+            File.Exists(Path.Combine(AppContext.BaseDirectory, "WattPulse.installed")))
         {
             var appDataDir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -205,7 +207,7 @@ public sealed class ConfigService : IDisposable
         var portablePath = Path.Combine(AppContext.BaseDirectory, "config.json");
         try
         {
-            var probePath = Path.Combine(AppContext.BaseDirectory, ".wattpulse_write_probe");
+            var probePath = Path.Combine(AppContext.BaseDirectory, $".wattpulse_{Guid.NewGuid():N}.tmp");
             File.WriteAllText(probePath, string.Empty);
             File.Delete(probePath);
             return portablePath;

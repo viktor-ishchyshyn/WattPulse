@@ -1,110 +1,146 @@
-using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Xml.Linq;
 
 namespace WattPulse.Services;
 
-/// <summary>
-/// Manages elevated Windows startup via Task Scheduler (RunLevel=HighestAvailable).
-/// Standard HKCU\Run registry entries are silently skipped by Windows for requireAdministrator apps.
-/// </summary>
+internal interface IStartupTasks
+{
+    string? Read(string name);
+    void Register(string name, string xml, string user);
+    void Delete(string name);
+}
+
+internal sealed class WindowsStartupTasks : IStartupTasks
+{
+    private readonly dynamic _root;
+
+    public WindowsStartupTasks()
+    {
+        dynamic service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service", true)!)!;
+        service.Connect();
+        _root = service.GetFolder(@"\");
+    }
+
+    public string? Read(string name)
+    {
+        try { return (string)_root.GetTask(name).Xml; }
+        catch (COMException ex) when (ex.HResult == unchecked((int)0x80070002)) { return null; }
+        catch (FileNotFoundException) { return null; }
+    }
+
+    public void Register(string name, string xml, string user)
+    {
+        const int createOrUpdate = 6, interactiveToken = 3;
+        _root.RegisterTask(name, xml, createOrUpdate, user, null, interactiveToken);
+    }
+
+    public void Delete(string name) => _root.DeleteTask(name, 0);
+}
+
+/// <summary>One task per user and app location. Only a matching v1.1 task is migrated.</summary>
 public sealed class StartupService
 {
-    public const string DefaultTaskName = "WattPulse";
-    private readonly string _taskName;
+    private const string LegacyTask = "WattPulse";
+    private readonly object _sync = new();
+    private readonly string _exe;
+    private readonly string _user;
+    private readonly string _sid;
+    private readonly Func<IStartupTasks> _connect;
+    private volatile int _cached = -1;
 
-    public StartupService(string taskName = DefaultTaskName)
+    internal string TaskName { get; }
+    public bool? CachedEnabled => _cached switch { 0 => false, 1 => true, _ => null };
+
+    public StartupService() : this(Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "WattPulse.exe"),
+        () => new WindowsStartupTasks()) { }
+
+    internal StartupService(string exe, Func<IStartupTasks> connect)
     {
-        _taskName = taskName;
+        _exe = Path.GetFullPath(exe);
+        _connect = connect;
+        using var identity = WindowsIdentity.GetCurrent();
+        _user = identity.Name;
+        _sid = identity.User!.Value;
+        var directory = Path.GetDirectoryName(_exe)!;
+        var location = Encoding.UTF8.GetBytes(directory.ToUpperInvariant());
+        var key = Convert.ToHexString(SHA256.HashData(location))[..16];
+        TaskName = $"WattPulse-{_sid}-{key}";
     }
 
-    public bool IsEnabled()
+    private bool Owns(string? xml, bool allowVersionChange = false)
     {
-        try
-        {
-            var result = RunSchtasks($"/Query /TN \"{_taskName}\"");
-            return result.ExitCode == 0;
-        }
-        catch
-        {
-            return false;
-        }
+        if (xml is null) return false;
+        var task = XDocument.Parse(xml);
+        var user = task.Descendants().FirstOrDefault(e => e.Name.LocalName == "Principal")?
+            .Elements().FirstOrDefault(e => e.Name.LocalName == "UserId")?.Value;
+        if (!string.Equals(_user, user, StringComparison.OrdinalIgnoreCase) && _sid != user) return false;
+        var command = task.Descendants().SingleOrDefault(e => e.Name.LocalName == "Command")?.Value.Trim('"');
+        if (string.Equals(command, _exe, StringComparison.OrdinalIgnoreCase)) return true;
+        // A new portable release in the same directory may replace an older
+        // versioned portable task when the user explicitly enables startup.
+        static bool Portable(string path) =>
+            Path.GetFileName(path).StartsWith("WattPulse-v", StringComparison.OrdinalIgnoreCase) &&
+            path.EndsWith("-win-x64-portable.exe", StringComparison.OrdinalIgnoreCase);
+        return allowVersionChange && command != null && Portable(command) && Portable(_exe) &&
+            string.Equals(Path.GetDirectoryName(command), Path.GetDirectoryName(_exe), StringComparison.OrdinalIgnoreCase);
     }
 
-    public (bool Success, string? ErrorMessage) SetEnabled(bool enable, string? executablePath = null)
+    private bool IsActive(string? xml) => xml != null && Owns(xml) &&
+        !XDocument.Parse(xml).Descendants().Any(e => e.Name.LocalName == "Enabled" && e.Value == "false");
+
+    public bool? Refresh()
     {
-        return enable
-            ? Enable(executablePath ?? ResolveCurrentExecutablePath())
-            : Disable();
-    }
-
-    public (bool Success, string? ErrorMessage) Enable(string executablePath)
-    {
-        if (string.IsNullOrWhiteSpace(executablePath) || !File.Exists(executablePath))
-        {
-            return (false, "Не знайдено виконуваний файл WattPulse.exe.");
-        }
-
-        var workingDirectory = Path.GetDirectoryName(executablePath) ?? AppContext.BaseDirectory;
-        var userId = GetCurrentUserId();
-        var xml = BuildTaskXml(executablePath, workingDirectory, userId);
-
-        var tempXmlPath = Path.Combine(Path.GetTempPath(), $"WattPulse_Task_{Guid.NewGuid():N}.xml");
-        try
-        {
-            File.WriteAllText(tempXmlPath, xml, Encoding.Unicode);
-            var result = RunSchtasks($"/Create /TN \"{_taskName}\" /XML \"{tempXmlPath}\" /F");
-            if (result.ExitCode == 0)
-            {
-                return (true, null);
-            }
-
-            var error = string.IsNullOrWhiteSpace(result.StdErr) ? result.StdOut : result.StdErr;
-            return (false, $"Не вдалося створити завдання автозапуску: {error.Trim()}");
-        }
-        catch (Exception ex)
-        {
-            return (false, ex.Message);
-        }
-        finally
+        lock (_sync)
         {
             try
             {
-                if (File.Exists(tempXmlPath))
-                {
-                    File.Delete(tempXmlPath);
-                }
+                var scheduler = _connect();
+                _cached = IsActive(scheduler.Read(TaskName)) || IsActive(scheduler.Read(LegacyTask)) ? 1 : 0;
             }
-            catch
+            catch (Exception ex)
             {
-                // Ignore temp cleanup failures.
+                _cached = -1;
+                AppLog.Warn("Unable to query startup task.", ex);
             }
+            return CachedEnabled;
         }
     }
 
-    public (bool Success, string? ErrorMessage) Disable()
+    public (bool Success, string? ErrorMessage) SetEnabled(bool enable)
     {
-        try
+        lock (_sync)
         {
-            if (!IsEnabled())
+            try
             {
+                var scheduler = _connect();
+                var current = scheduler.Read(TaskName);
+                var legacy = scheduler.Read(LegacyTask);
+                if (enable)
+                {
+                    if (!File.Exists(_exe)) throw new FileNotFoundException(_exe);
+                    if (current != null && !Owns(current, allowVersionChange: true))
+                        throw new InvalidOperationException("Startup task belongs to another application.");
+                    scheduler.Register(TaskName, BuildTaskXml(_exe, Path.GetDirectoryName(_exe)!, _user), _user);
+                    if (!IsActive(scheduler.Read(TaskName)))
+                        throw new InvalidOperationException("Cannot verify startup task.");
+                }
+                else if (Owns(current)) scheduler.Delete(TaskName);
+
+                if (Owns(legacy, allowVersionChange: enable)) scheduler.Delete(LegacyTask);
+                _cached = enable ? 1 : 0;
                 return (true, null);
             }
-
-            var result = RunSchtasks($"/Delete /TN \"{_taskName}\" /F");
-            if (result.ExitCode == 0)
+            catch (Exception ex)
             {
-                return (true, null);
+                AppLog.Warn("Startup task update failed.", ex);
+                Refresh();
+                return (false, ex.Message);
             }
-
-            var error = string.IsNullOrWhiteSpace(result.StdErr) ? result.StdOut : result.StdErr;
-            return (false, $"Не вдалося видалити завдання автозапуску: {error.Trim()}");
-        }
-        catch (Exception ex)
-        {
-            return (false, ex.Message);
         }
     }
 
@@ -161,6 +197,7 @@ public sealed class StartupService
                   <Actions Context="Author">
                     <Exec>
                       <Command>{escapedExe}</Command>
+                      <Arguments>--autostart</Arguments>
                       <WorkingDirectory>{escapedDir}</WorkingDirectory>
                     </Exec>
                   </Actions>
@@ -168,34 +205,4 @@ public sealed class StartupService
                 """;
     }
 
-    private static string ResolveCurrentExecutablePath()
-        => Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "WattPulse.exe");
-
-    private static string GetCurrentUserId()
-    {
-        using var identity = WindowsIdentity.GetCurrent();
-        return identity.Name;
-    }
-
-    private static (int ExitCode, string StdOut, string StdErr) RunSchtasks(string arguments)
-    {
-        using var process = new Process
-        {
-            StartInfo = new ProcessStartInfo
-            {
-                FileName = "schtasks.exe",
-                Arguments = arguments,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true
-            }
-        };
-
-        process.Start();
-        var stdOut = process.StandardOutput.ReadToEnd();
-        var stdErr = process.StandardError.ReadToEnd();
-        process.WaitForExit(10_000);
-        return (process.ExitCode, stdOut, stdErr);
-    }
 }

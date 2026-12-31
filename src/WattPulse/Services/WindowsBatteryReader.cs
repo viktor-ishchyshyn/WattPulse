@@ -18,7 +18,9 @@ public sealed record RawBatteryReading(
     double? ChargeLevelPercent,
     double? DegradationPercent,
     double? VoltageVolts,
-    int? EstimatedRunTimeSeconds);
+    int? EstimatedRunTimeSeconds,
+    string DeviceKey = "",
+    bool IsRelative = false);
 
 /// <summary>
 /// Reads battery status directly from Windows kernel via IOCTL_BATTERY_QUERY_STATUS.
@@ -47,6 +49,9 @@ public sealed class WindowsBatteryReader : IDisposable
     private const uint BATTERY_DISCHARGING = 0x00000002;
     private const uint BATTERY_CHARGING = 0x00000004;
 
+    private const uint BATTERY_SYSTEM_BATTERY = 0x80000000;
+    private const uint BATTERY_CAPACITY_RELATIVE = 0x40000000;
+    private const uint BATTERY_IS_SHORT_TERM = 0x20000000;
     private const uint BATTERY_UNKNOWN_CAPACITY = 0xFFFFFFFF;
     private const uint BATTERY_UNKNOWN_VOLTAGE = 0xFFFFFFFF;
     private const uint BATTERY_UNKNOWN_TIME = 0xFFFFFFFF;
@@ -58,93 +63,71 @@ public sealed class WindowsBatteryReader : IDisposable
         public required SafeFileHandle Handle { get; init; }
         public string Name { get; set; } = "Battery";
         public uint Tag { get; set; }
-        public uint DesignedCapacityMwh { get; set; }
-        public uint FullChargedCapacityMwh { get; set; }
+        public bool IsRelative { get; set; }
+        public uint DesignedCapacity { get; set; }
+        public uint FullChargedCapacity { get; set; }
 
         public void Dispose() => Handle.Dispose();
     }
 
     private readonly object _sync = new();
     private readonly List<BatteryDevice> _devices = new();
-    private bool _initialized;
+    private long _nextDiscovery;
     private bool _disposed;
 
     public void Initialize()
     {
         lock (_sync)
         {
-            if (_initialized || _disposed)
-            {
-                return;
-            }
-
-            _initialized = true;
-            DiscoverBatteries();
+            if (!_disposed) DiscoverBatteries();
         }
     }
 
-    public IReadOnlyList<RawBatteryReading> SampleAll()
+    public IReadOnlyList<RawBatteryReading> SampleAll(bool? isAcOnline = null)
     {
         lock (_sync)
         {
-            if (_disposed)
-            {
-                return Array.Empty<RawBatteryReading>();
-            }
+            if (_disposed) return [];
+            if (Environment.TickCount64 >= _nextDiscovery) DiscoverBatteries();
 
-            if (!_initialized)
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                _initialized = true;
-                DiscoverBatteries();
-            }
-
-            if (_devices.Count == 0)
-            {
-                DiscoverBatteries();
-            }
-
-            var results = new List<RawBatteryReading>(_devices.Count);
-            var needsRediscovery = false;
-
-            for (int i = 0; i < _devices.Count; i++)
-            {
-                var dev = _devices[i];
-                if (!TryReadDevice(dev, out var reading))
+                var readings = new List<RawBatteryReading>(_devices.Count);
+                foreach (var device in _devices)
                 {
-                    needsRediscovery = true;
-                    continue;
+                    if (!TryReadDevice(device, isAcOnline, out var reading)) break;
+                    readings.Add(reading);
                 }
+                if (readings.Count == _devices.Count) return readings;
 
-                results.Add(reading);
+                // Do not return a partial pack total on transient IOCTL failure.
+                AppLog.Warn("Battery read failed, refreshing the battery list.");
+                if (attempt == 0) DiscoverBatteries();
             }
-
-            if (needsRediscovery && results.Count == 0)
-            {
-                CloseDevices();
-                DiscoverBatteries();
-                for (int i = 0; i < _devices.Count; i++)
-                {
-                    if (TryReadDevice(_devices[i], out var reading))
-                    {
-                        results.Add(reading);
-                    }
-                }
-            }
-
-            return results;
+            return [];
         }
     }
+
+    internal static bool IsSystemBattery(uint capabilities)
+        => (capabilities & (BATTERY_SYSTEM_BATTERY | BATTERY_IS_SHORT_TERM)) == BATTERY_SYSTEM_BATTERY;
+
+    internal static bool HasAbsoluteUnits(uint capabilities)
+        => (capabilities & BATTERY_CAPACITY_RELATIVE) == 0;
+
+    internal static double? EnergyWh(uint capacity, bool relative)
+        => !relative && capacity != BATTERY_UNKNOWN_CAPACITY ? capacity / 1000.0 : null;
 
     /// <summary>
     /// Resolves ChargeRateWatts and DischargeRateWatts from raw BATTERY_STATUS.PowerState + signed Rate.
     /// Explicitly handles firmware/EC quirks where Rate is positive while BATTERY_DISCHARGING is set.
     /// </summary>
-    public static (double ChargeW, double DischargeW) ResolveChargeDischargeRates(
+    public static (double? ChargeW, double? DischargeW) ResolveChargeDischargeRates(
         uint powerStateFlags,
         int rawSignedRateMilliwatts,
-        bool? isAcOnlineOverride = null)
+        bool? isAcOnlineOverride = null, bool relative = false)
     {
-        if (rawSignedRateMilliwatts == BATTERY_UNKNOWN_RATE || rawSignedRateMilliwatts == 0)
+        if (relative || rawSignedRateMilliwatts == BATTERY_UNKNOWN_RATE) return (null, null);
+        if (rawSignedRateMilliwatts == 0)
         {
             return (0.0, 0.0);
         }
@@ -166,12 +149,10 @@ public sealed class WindowsBatteryReader : IDisposable
             return (0.0, magnitudeW);
         }
 
-        // Rule 3: Explicit BATTERY_CHARGING flag (still respect negative Rate if firmware negated it).
+        // Rule 3: Explicit charging direction. The energy trend independently validates it.
         if (flagCharging && !flagDischarging)
         {
-            return rawSignedRateMilliwatts < 0
-                ? (0.0, magnitudeW)
-                : (magnitudeW, 0.0);
+            return (magnitudeW, 0.0);
         }
 
         // Rule 4: Both or neither flag set -> rely on signed Rate.
@@ -196,6 +177,7 @@ public sealed class WindowsBatteryReader : IDisposable
     private void DiscoverBatteries()
     {
         CloseDevices();
+        _nextDiscovery = Environment.TickCount64 + 10_000;
 
         var guid = GuidDevClassBattery;
         var hDevInfo = SetupDiGetClassDevs(ref guid, IntPtr.Zero, IntPtr.Zero, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
@@ -279,6 +261,7 @@ public sealed class WindowsBatteryReader : IDisposable
         finally
         {
             SetupDiDestroyDeviceInfoList(hDevInfo);
+            if (_devices.Count > 0) _nextDiscovery = Environment.TickCount64 + 60_000;
         }
     }
 
@@ -306,7 +289,7 @@ public sealed class WindowsBatteryReader : IDisposable
             InformationLevel = BATTERY_QUERY_INFORMATION_LEVEL.BatteryInformation
         };
 
-        if (DeviceIoControl(
+        if (!DeviceIoControl(
                 dev.Handle,
                 IOCTL_BATTERY_QUERY_INFORMATION,
                 ref query,
@@ -314,11 +297,11 @@ public sealed class WindowsBatteryReader : IDisposable
                 out BATTERY_INFORMATION info,
                 (uint)Marshal.SizeOf<BATTERY_INFORMATION>(),
                 out _,
-                IntPtr.Zero))
-        {
-            dev.DesignedCapacityMwh = info.DesignedCapacity;
-            dev.FullChargedCapacityMwh = info.FullChargedCapacity;
-        }
+                IntPtr.Zero) || !IsSystemBattery(info.Capabilities)) return false;
+
+        dev.IsRelative = !HasAbsoluteUnits(info.Capabilities);
+        dev.DesignedCapacity = info.DesignedCapacity;
+        dev.FullChargedCapacity = info.FullChargedCapacity;
 
         var nameQuery = new BATTERY_QUERY_INFORMATION
         {
@@ -347,7 +330,7 @@ public sealed class WindowsBatteryReader : IDisposable
         return true;
     }
 
-    private static bool TryReadDevice(BatteryDevice dev, out RawBatteryReading reading)
+    private static bool TryReadDevice(BatteryDevice dev, bool? ac, out RawBatteryReading reading)
     {
         reading = default!;
 
@@ -391,27 +374,15 @@ public sealed class WindowsBatteryReader : IDisposable
         var isChargingFlag = (status.PowerState & BATTERY_CHARGING) != 0;
         var isDischargingFlag = (status.PowerState & BATTERY_DISCHARGING) != 0;
 
-        double? chargeW = null;
-        double? dischargeW = null;
-        if (status.Rate != BATTERY_UNKNOWN_RATE)
-        {
-            var (c, d) = ResolveChargeDischargeRates(status.PowerState, status.Rate);
-            chargeW = c;
-            dischargeW = d;
-        }
+        var (chargeW, dischargeW) = ResolveChargeDischargeRates(status.PowerState, status.Rate, ac, dev.IsRelative);
+        var remainingWh = EnergyWh(status.Capacity, dev.IsRelative);
+        var fullWh = dev.FullChargedCapacity > 0 ? EnergyWh(dev.FullChargedCapacity, dev.IsRelative) : null;
+        var designedWh = dev.DesignedCapacity > 0 ? EnergyWh(dev.DesignedCapacity, dev.IsRelative) : null;
 
-        double? remainingWh = status.Capacity != BATTERY_UNKNOWN_CAPACITY
-            ? status.Capacity / 1000.0
-            : null;
-        double? fullWh = dev.FullChargedCapacityMwh > 0 && dev.FullChargedCapacityMwh != BATTERY_UNKNOWN_CAPACITY
-            ? dev.FullChargedCapacityMwh / 1000.0
-            : null;
-        double? designedWh = dev.DesignedCapacityMwh > 0 && dev.DesignedCapacityMwh != BATTERY_UNKNOWN_CAPACITY
-            ? dev.DesignedCapacityMwh / 1000.0
-            : null;
-
-        double? levelPct = remainingWh.HasValue && fullWh is > 0.0
-            ? Math.Clamp((remainingWh.Value / fullWh.Value) * 100.0, 0.0, 100.0)
+        // Ratios are meaningful for one relative pack, but relative units are never Wh or W.
+        double? levelPct = status.Capacity != BATTERY_UNKNOWN_CAPACITY
+            && dev.FullChargedCapacity is > 0 and < BATTERY_UNKNOWN_CAPACITY
+            ? Math.Clamp(100.0 * status.Capacity / dev.FullChargedCapacity, 0, 100)
             : null;
 
         double? degradationPct = fullWh.HasValue && designedWh is > 0.0
@@ -461,7 +432,9 @@ public sealed class WindowsBatteryReader : IDisposable
             levelPct,
             degradationPct,
             voltageV,
-            estTimeSec);
+            estTimeSec,
+            $"{dev.DevicePath}:{dev.Tag}",
+            dev.IsRelative);
 
         return true;
     }

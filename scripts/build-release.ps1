@@ -1,116 +1,94 @@
 param(
-    [string]$Version = "1.1.0",
-    [switch]$SkipTests
+    [ValidatePattern('^\d+\.\d+\.\d+$')]
+    [string]$Version = "1.2.0",
+    [switch]$SkipTests,
+    [switch]$Offline
 )
 
 $ErrorActionPreference = "Stop"
-
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $projectPath = Join-Path $repoRoot "src\WattPulse\WattPulse.csproj"
 $solutionPath = Join-Path $repoRoot "WattPulse.sln"
 $issPath = Join-Path $repoRoot "installer\WattPulse.iss"
 $distDir = Join-Path $repoRoot "dist"
-$stagingPortable = Join-Path $distDir "staging\portable"
-$stagingInstalled = Join-Path $distDir "staging\installed"
 
 function Find-InnoSetupCompiler {
-    $candidates = @(
+    foreach ($path in @(
         "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+        "$env:USERPROFILE\AppData\Local\Programs\Inno Setup 6\ISCC.exe",
         "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
         "C:\Program Files\Inno Setup 6\ISCC.exe"
-    )
-    foreach ($path in $candidates) {
-        if (Test-Path $path) {
-            return $path
-        }
+    )) {
+        if (Test-Path -LiteralPath $path) { return $path }
     }
-    $cmd = Get-Command iscc -ErrorAction SilentlyContinue
-    if ($cmd) {
-        return $cmd.Source
-    }
-    throw "Inno Setup 6 (ISCC.exe) was not found. Install Inno Setup 6 and retry."
+    $command = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    if ($command) { return $command.Source }
+    throw "Inno Setup 6 (ISCC.exe) was not found."
 }
 
-Write-Host "=== WattPulse Release Builder v$Version ===" -ForegroundColor Cyan
-
-# Ensure no running WattPulse instance locks binaries.
-$running = Get-Process WattPulse -ErrorAction SilentlyContinue
-if ($running) {
-    Write-Host "Stopping running WattPulse process..." -ForegroundColor Yellow
-    Stop-Process -Name WattPulse -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 500
+$iscc = Find-InnoSetupCompiler
+$buildOptions = @("-c", "Release", "--disable-build-servers", "-m:1")
+if ($Offline) {
+    $cache = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { "$env:USERPROFILE\.nuget\packages" }
+    $buildOptions += @("-p:RestoreSources=$cache", "-p:NuGetAudit=false")
 }
-
 if (-not $SkipTests) {
-    Write-Host "`n[1/4] Running Release build & unit tests..." -ForegroundColor Cyan
-    dotnet test $solutionPath -c Release
+    dotnet test $solutionPath @buildOptions
     if ($LASTEXITCODE -ne 0) { throw "Tests failed." }
 }
 
-# Clean output directories
-if (Test-Path $distDir) {
-    Remove-Item -Recurse -Force $distDir
-}
-New-Item -ItemType Directory -Force -Path $stagingPortable, $stagingInstalled | Out-Null
+# Build both packages in a new, private subdirectory. Keep existing releases and
+# any portable config.json in dist intact, including on a compiler failure.
+[void][IO.Directory]::CreateDirectory($distDir)
+$distDir = (Resolve-Path -LiteralPath $distDir).Path
+$name = ".stage-" + [guid]::NewGuid().ToString("N")
+$stage = (New-Item -Path (Join-Path $distDir $name) -ItemType Directory).FullName
+$portable = Join-Path $stage "portable"
+$installed = Join-Path $stage "installed"
+$prefix = "WattPulse-v$Version-win-x64"
+$publish = $buildOptions + @("-r", "win-x64", "--self-contained", "true",
+    "-p:Version=$Version", "-p:DebugType=None", "-p:DebugSymbols=false")
+try {
+    dotnet publish $projectPath @publish -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o $portable
+    if ($LASTEXITCODE -ne 0) { throw "Portable publish failed." }
+    Copy-Item -LiteralPath (Join-Path $portable "WattPulse.exe") -Destination (Join-Path $stage "$prefix-portable.exe")
 
-# 2. Publish Portable Single-File Self-Contained win-x64 EXE
-Write-Host "`n[2/4] Publishing Portable single-file win-x64 executable..." -ForegroundColor Cyan
-dotnet publish $projectPath `
-    -c Release `
-    -r win-x64 `
-    --self-contained true `
-    -p:Version=$Version `
-    -p:PublishSingleFile=true `
-    -p:IncludeNativeLibrariesForSelfExtract=true `
-    -p:EnableCompressionInSingleFile=true `
-    -p:DebugType=None `
-    -p:DebugSymbols=false `
-    -o $stagingPortable
-if ($LASTEXITCODE -ne 0) { throw "Portable publish failed." }
-
-$portableExe = Join-Path $distDir "WattPulse-v$Version-win-x64-portable.exe"
-Copy-Item -Force (Join-Path $stagingPortable "WattPulse.exe") $portableExe
-
-# 3. Publish Installed Self-Contained win-x64 folder + Compile Inno Setup Installer
-Write-Host "`n[3/4] Publishing self-contained win-x64 files for installer..." -ForegroundColor Cyan
-dotnet publish $projectPath `
-    -c Release `
-    -r win-x64 `
-    --self-contained true `
-    -p:Version=$Version `
-    -p:PublishSingleFile=false `
-    -p:DebugType=None `
-    -p:DebugSymbols=false `
-    -o $stagingInstalled
-if ($LASTEXITCODE -ne 0) { throw "Installer staging publish failed." }
-
-$iscc = Find-InnoSetupCompiler
-Write-Host "`n[4/4] Building Windows installer with Inno Setup ($iscc)..." -ForegroundColor Cyan
-$innoSucceeded = $false
-for ($attempt = 1; $attempt -le 3; $attempt++) {
-    & $iscc "/DAppVersion=$Version" "/DPublishDir=$stagingInstalled" "/DOutputDir=$distDir" $issPath
-    if ($LASTEXITCODE -eq 0) {
-        $innoSucceeded = $true
-        break
+    dotnet publish $projectPath @publish -p:PublishSingleFile=false -o $installed
+    if ($LASTEXITCODE -ne 0) { throw "Installed publish failed." }
+    Set-Content -LiteralPath (Join-Path $installed "WattPulse.installed") -Value $Version -Encoding Ascii
+    $innoSucceeded = $false
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        & $iscc /Qp "/DAppVersion=$Version" "/DPublishDir=$installed" "/DOutputDir=$stage" $issPath
+        if ($LASTEXITCODE -eq 0) {
+            $innoSucceeded = $true
+            break
+        }
+        Write-Warning "Inno Setup attempt $attempt failed (often transient antivirus lock); retrying in 2s..."
+        Start-Sleep -Seconds 2
     }
-    Write-Host "Inno Setup attempt $attempt failed (often transient antivirus file lock); retrying in 2s..." -ForegroundColor Yellow
-    Start-Sleep -Seconds 2
+    if (-not $innoSucceeded) { throw "Inno Setup compilation failed after 3 attempts." }
+
+    $artifacts = @("$prefix-portable.exe", "$prefix-setup.exe")
+    $sums = foreach ($item in $artifacts) {
+        $fullPath = Join-Path $stage $item
+        $info = Get-Item -LiteralPath $fullPath
+        if ($info.Length -lt 1MB -or $info.VersionInfo.FileVersion -notlike "$Version.*") {
+            throw "Unexpected file version or size for $item"
+        }
+        $hash = Get-FileHash -LiteralPath $fullPath -Algorithm SHA256
+        "$($hash.Hash.ToLowerInvariant())  $item"
+    }
+    foreach ($item in $artifacts) {
+        Copy-Item -LiteralPath (Join-Path $stage $item) -Destination (Join-Path $distDir $item) -Force
+    }
+    Set-Content -LiteralPath (Join-Path $distDir "SHA256SUMS.txt") -Value $sums -Encoding Ascii
+    Write-Output $sums
 }
-if (-not $innoSucceeded) { throw "Inno Setup compilation failed after 3 attempts." }
-
-$setupExe = Join-Path $distDir "WattPulse-v$Version-win-x64-setup.exe"
-
-# Remove staging folders so dist/ stays clean with release artifacts only
-Remove-Item -Recurse -Force (Join-Path $distDir "staging")
-
-# Generate SHA-256 checksums
-$checksumFile = Join-Path $distDir "SHA256SUMS.txt"
-$hashes = @($portableExe, $setupExe) | ForEach-Object {
-    $h = Get-FileHash -Algorithm SHA256 -Path $_
-    "$($h.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_)"
+finally {
+    $target = (Resolve-Path -LiteralPath $stage).Path
+    if ((Split-Path -Parent $target) -ne $distDir -or (Split-Path -Leaf $target) -ne $name -or
+        ((Get-Item -LiteralPath $target -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Unexpected staging directory. Cleanup aborted."
+    }
+    Remove-Item -LiteralPath $target -Recurse -Force
 }
-Set-Content -Path $checksumFile -Value $hashes -Encoding UTF8
-
-Write-Host "`n=== Release artifacts ready ===" -ForegroundColor Green
-Get-ChildItem $distDir -File | Select-Object Name, @{Name="SizeMB";Expression={[math]::Round($_.Length / 1MB, 2)}} | Format-Table -AutoSize
-Get-Content $checksumFile

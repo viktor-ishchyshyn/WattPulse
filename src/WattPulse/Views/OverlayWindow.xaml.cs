@@ -12,8 +12,7 @@ namespace WattPulse.Views;
 
 public partial class OverlayWindow : Window
 {
-    private const int HotkeyId = 0x5750; // "WP"
-    private const double EdgeSnapDistance = 14.0;
+    private readonly HotkeyRegistration _registration;
 
     private static readonly SolidColorBrush NormalBorderBrush = CreateFrozenBrush(Color.FromArgb(0x36, 0xFF, 0xFF, 0xFF));
     private static readonly SolidColorBrush DragBorderBrush = CreateFrozenBrush(Color.FromRgb(0x38, 0xBD, 0xF8));
@@ -42,22 +41,33 @@ public partial class OverlayWindow : Window
     private bool _allowClose;
     private bool _positionInitialized;
 
-    public bool IsHotkeyRegistered { get; private set; }
+    public bool IsHotkeyRegistered => _registration.Binding.IsEnabled;
     public HotkeyBinding CurrentHotkey => _hotkeyBinding;
 
     public event EventHandler<(double Left, double Top)>? PositionChanged;
     public event EventHandler? HotkeyToggleRequested;
+    public event EventHandler? ResumeRequested;
     public event EventHandler<bool>? ManualDragStateChanged;
     public event EventHandler<bool>? VisibilityStateChanged;
 
     public OverlayWindow(AppConfig initialConfig)
     {
         InitializeComponent();
+        _registration = new HotkeyRegistration(
+            (id, binding) => Win32Interop.RegisterGlobalHotkey(_hwnd, id, binding),
+            id => Win32Interop.UnregisterGlobalHotkey(_hwnd, id));
         _config = initialConfig.Normalize();
         HotkeyParser.TryParse(_config.ToggleHotkey, out _hotkeyBinding);
 
         ApplyConfig(_config);
         ApplyLocalizedLabels();
+
+        // Pre-seed DIP coordinates before Show() so Windows never flashes CW_USEDEFAULT.
+        if (_config.OverlayLeft is { } preLeft && _config.OverlayTop is { } preTop)
+        {
+            Left = preLeft;
+            Top = preTop;
+        }
 
         _interactionTimer = new DispatcherTimer(DispatcherPriority.Input)
         {
@@ -67,6 +77,12 @@ public partial class OverlayWindow : Window
 
         SourceInitialized += OnSourceInitialized;
         Loaded += OnLoaded;
+        ContentRendered += OnContentRendered;
+        SizeChanged += (_, _) =>
+        {
+            if (_positionInitialized && IsVisible && !_isDragging && _hwnd != IntPtr.Zero)
+                Win32Interop.PlaceWindow(_hwnd);
+        };
     }
 
     public void EnsureHiddenWindowInitialized()
@@ -127,27 +143,9 @@ public partial class OverlayWindow : Window
     {
         HotkeyParser.TryParse(HotkeyParser.NormalizeConfigString(hotkeyConfigString), out var nextBinding);
 
-        if (_hwnd == IntPtr.Zero)
-        {
-            _hotkeyBinding = nextBinding;
-            return !nextBinding.IsEnabled;
-        }
-
-        if (IsHotkeyRegistered)
-        {
-            Win32Interop.UnregisterGlobalHotkey(_hwnd, HotkeyId);
-            IsHotkeyRegistered = false;
-        }
-
+        if (!_registration.TrySet(nextBinding)) return false;
         _hotkeyBinding = nextBinding;
-
-        if (!nextBinding.IsEnabled)
-        {
-            return true;
-        }
-
-        IsHotkeyRegistered = Win32Interop.RegisterGlobalHotkey(_hwnd, HotkeyId, nextBinding);
-        return IsHotkeyRegistered;
+        return true;
     }
 
     public void ApplyConfig(AppConfig config)
@@ -177,7 +175,6 @@ public partial class OverlayWindow : Window
         PdLabelText.Text = LocalizationService.T("HudInputPd");
         SystemLabelText.Text = LocalizationService.T("HudSystem");
         BatteryLabelText.Text = LocalizationService.T("HudBattery");
-        SensorHintText.Text = "⚠ " + LocalizationService.T("HudPawnIoHint");
         DragHintText.Text = _manualDragUnlocked
             ? LocalizationService.T("HudDragHintManual")
             : LocalizationService.T("HudDragHintAlt");
@@ -186,10 +183,7 @@ public partial class OverlayWindow : Window
     public void ResetToDefaultPosition()
     {
         UpdateLayout();
-        var workArea = SystemParameters.WorkArea;
-        var width = ActualWidth > 0 ? ActualWidth : 216;
-        Left = Math.Max(workArea.Left + 12, workArea.Right - width - 18);
-        Top = workArea.Top + 18;
+        Win32Interop.PlaceWindow(_hwnd, reset: true);
         _positionInitialized = true;
     }
 
@@ -198,67 +192,38 @@ public partial class OverlayWindow : Window
         _lastStatus = status;
         _config = config.Normalize();
 
-        // Line 1: PD / Charger Input
-        if (status.IsAcOnline)
-        {
-            PdValueText.Text = $"~{status.PdInputWatts:0} W";
-            PdValueText.Foreground = status.IsNearPdLimit ? PdNearLimitBrush : PdNormalBrush;
-        }
-        else
-        {
-            PdValueText.Text = LocalizationService.T("HudBatteryOnly");
-            PdValueText.Foreground = PdOfflineBrush;
-        }
-
-        // Line 2: System Consumption
-        SystemValueText.Text = $"{status.SystemPowerWatts:0} W";
-
+        PdValueText.Text = status.IsAcOnline == false
+            ? LocalizationService.T("HudBatteryOnly") : PowerDisplay.Input(status);
+        PdValueText.Foreground = !status.PdInputWatts.HasValue || status.IsAcOnline != true
+            ? PdOfflineBrush : status.IsNearPdLimit ? PdNearLimitBrush : PdNormalBrush;
+        SystemValueText.Text = PowerDisplay.SystemDraw(status);
+        BreakdownText.Visibility = _config.ShowComponentBreakdown ? Visibility.Visible : Visibility.Collapsed;
         if (_config.ShowComponentBreakdown)
         {
-            BreakdownText.Visibility = Visibility.Visible;
-            var cpuPart = status.IsCpuSensorAvailable ? $"CPU {status.CpuPowerWatts:0}" : "CPU —";
-            if (status.IsUsingBatteryMeasurementForSystem)
-            {
-                BreakdownText.Text = $"{cpuPart} • GPU {status.GpuPowerWatts:0} • {LocalizationService.T("HudBreakdownBatterySource")}";
-            }
-            else
-            {
-                BreakdownText.Text = $"{cpuPart} + GPU {status.GpuPowerWatts:0} + {status.ConfiguredOffsetWatts:0} W";
-            }
-        }
-        else
-        {
-            BreakdownText.Visibility = Visibility.Collapsed;
+            var source = status.IsUsingBatteryMeasurementForSystem
+                ? LocalizationService.T("HudBreakdownBatterySource")
+                : status.IsAcOnline == false && status.IsBatteryRateEstimated ? "ΔWh"
+                : $"+ {status.ConfiguredOffsetWatts:0.#} W";
+            BreakdownText.Text = $"{PowerDisplay.Components(status)} • {source}";
         }
 
-        // Line 3: Battery Rate + %
         BatteryPercentText.Text = status.BatteryLevelPercent is { } pct ? $"({pct:0}%)" : string.Empty;
-
-        switch (status.BatteryState)
+        BatteryValueText.Text = PowerDisplay.Battery(status);
+        BatteryValueText.Foreground = status.BatteryState switch
         {
-            case BatteryFlowState.Charging:
-                BatteryValueText.Text = $"+{status.NetBatteryWatts:0} W";
-                BatteryValueText.Foreground = ChargingBrush;
-                break;
+            BatteryFlowState.Charging => ChargingBrush,
+            BatteryFlowState.Discharging => DischargingBrush,
+            BatteryFlowState.Balanced => BalancedBrush,
+            _ => PdOfflineBrush
+        };
 
-            case BatteryFlowState.Balanced:
-                BatteryValueText.Text = "0 W";
-                BatteryValueText.Foreground = BalancedBrush;
-                break;
-
-            case BatteryFlowState.Discharging:
-                BatteryValueText.Text = $"-{Math.Abs(status.NetBatteryWatts):0} W";
-                BatteryValueText.Foreground = DischargingBrush;
-                break;
-        }
-
-        // Sustained hybrid discharge alert (>3 W while plugged in for >= 15 s)
         SetAlertVisualState(status.IsDischargeAlertActive, status.EstimatedTimeToEmpty);
-
-        // Show subtle hint if CPU RAPL sensor is unavailable (e.g. PawnIO not installed)
-        SensorHintBanner.Visibility = !status.IsCpuSensorAvailable && !status.IsUsingBatteryMeasurementForSystem
-            ? Visibility.Visible
-            : Visibility.Collapsed;
+        RuntimeText.Visibility = !status.IsDischargeAlertActive && status.EstimatedTimeToEmpty.HasValue
+            ? Visibility.Visible : Visibility.Collapsed;
+        RuntimeText.Text = $"{LocalizationService.T("Remaining")} {PowerCalculator.FormatTimeRemaining(status.EstimatedTimeToEmpty, config.Language)}";
+        var hint = PowerDisplay.MissingData(status);
+        SensorHintText.Text = hint is null ? "" : "⚠ " + hint;
+        SensorHintBanner.Visibility = hint is null ? Visibility.Collapsed : Visibility.Visible;
 
         // Keep overlay reliably above Windowed Borderless games without stealing focus.
         if (IsVisible && !_isInteractive && _hwnd != IntPtr.Zero)
@@ -274,8 +239,7 @@ public partial class OverlayWindow : Window
 
         if (_hwnd != IntPtr.Zero && IsHotkeyRegistered)
         {
-            Win32Interop.UnregisterGlobalHotkey(_hwnd, HotkeyId);
-            IsHotkeyRegistered = false;
+            _registration.TrySet(HotkeyBinding.Disabled);
         }
 
         if (_hwndSource is not null)
@@ -303,6 +267,7 @@ public partial class OverlayWindow : Window
     {
         _hwnd = new WindowInteropHelper(this).Handle;
         InitializeHwndHooks();
+        ApplyInitialPosition();
     }
 
     private void InitializeHwndHooks()
@@ -317,7 +282,7 @@ public partial class OverlayWindow : Window
 
         if (_hotkeyBinding.IsEnabled)
         {
-            IsHotkeyRegistered = Win32Interop.RegisterGlobalHotkey(_hwnd, HotkeyId, _hotkeyBinding);
+            _registration.TrySet(_hotkeyBinding);
         }
 
         Win32Interop.ApplyOverlayWindowStyles(_hwnd, clickThrough: true);
@@ -325,7 +290,16 @@ public partial class OverlayWindow : Window
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
-        ApplyInitialPosition();
+        if (_hwnd == IntPtr.Zero)
+        {
+            _hwnd = new WindowInteropHelper(this).Handle;
+        }
+
+        if (!_positionInitialized && _hwnd != IntPtr.Zero)
+        {
+            ApplyInitialPosition();
+        }
+
         if (_hwnd != IntPtr.Zero)
         {
             Win32Interop.ApplyOverlayWindowStyles(_hwnd, clickThrough: !_isInteractive);
@@ -335,8 +309,29 @@ public partial class OverlayWindow : Window
         _interactionTimer.Start();
     }
 
+    private void OnContentRendered(object? sender, EventArgs e)
+    {
+        // Re-apply saved pixel coordinates once initial SizeToContent layout has finalized.
+        if (_hwnd != IntPtr.Zero && !_isDragging)
+        {
+            ApplyInitialPosition();
+        }
+    }
+
     private void ApplyInitialPosition()
     {
+        if (_hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        if (_config.OverlayPixelLeft is { } px && _config.OverlayPixelTop is { } py)
+        {
+            Win32Interop.PlaceWindow(_hwnd, saved: new Win32Interop.POINT { X = px, Y = py });
+            _positionInitialized = true;
+            return;
+        }
+
         if (_config.OverlayLeft is { } savedLeft && _config.OverlayTop is { } savedTop)
         {
             Left = savedLeft;
@@ -349,35 +344,10 @@ public partial class OverlayWindow : Window
         ResetToDefaultPosition();
     }
 
+    public Win32Interop.POINT? PixelPosition => Win32Interop.WindowOrigin(_hwnd);
+
     private void ClampToVirtualScreen(bool snapToEdges = false)
-    {
-        var vLeft = SystemParameters.VirtualScreenLeft;
-        var vTop = SystemParameters.VirtualScreenTop;
-        var vWidth = SystemParameters.VirtualScreenWidth;
-        var vHeight = SystemParameters.VirtualScreenHeight;
-
-        var width = ActualWidth > 0 ? ActualWidth : 216;
-        var height = ActualHeight > 0 ? ActualHeight : 108;
-
-        var maxLeft = Math.Max(vLeft, vLeft + vWidth - width);
-        var maxTop = Math.Max(vTop, vTop + vHeight - height);
-
-        var clampedLeft = Math.Clamp(Left, vLeft, maxLeft);
-        var clampedTop = Math.Clamp(Top, vTop, maxTop);
-
-        if (snapToEdges && _config.SnapToScreenEdges)
-        {
-            var work = SystemParameters.WorkArea;
-            if (Math.Abs(clampedLeft - work.Left) <= EdgeSnapDistance) clampedLeft = work.Left + 6;
-            else if (Math.Abs((clampedLeft + width) - work.Right) <= EdgeSnapDistance) clampedLeft = work.Right - width - 6;
-
-            if (Math.Abs(clampedTop - work.Top) <= EdgeSnapDistance) clampedTop = work.Top + 6;
-            else if (Math.Abs((clampedTop + height) - work.Bottom) <= EdgeSnapDistance) clampedTop = work.Bottom - height - 6;
-        }
-
-        Left = clampedLeft;
-        Top = clampedTop;
-    }
+        => Win32Interop.PlaceWindow(_hwnd, snap: snapToEdges && _config.SnapToScreenEdges);
 
     private void OnInteractionTimerTick(object? sender, EventArgs e)
     {
@@ -495,9 +465,9 @@ public partial class OverlayWindow : Window
             ClampToVirtualScreen(snapToEdges: true);
             PositionChanged?.Invoke(this, (Left, Top));
         }
-        catch
+        catch (InvalidOperationException ex)
         {
-            // Ignore drag cancellation if mouse button was already released.
+            AppLog.Warn("Overlay drag canceled.", ex);
         }
         finally
         {
@@ -518,7 +488,15 @@ public partial class OverlayWindow : Window
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (msg == Win32Interop.WM_HOTKEY && wParam.ToInt32() == HotkeyId)
+        const int wmDisplayChange = 0x007e;
+        if (msg == wmDisplayChange && IsVisible)
+            Dispatcher.InvokeAsync(() => Win32Interop.PlaceWindow(_hwnd), DispatcherPriority.Loaded);
+
+        const int wmPowerBroadcast = 0x0218;
+        if (msg == wmPowerBroadcast && wParam.ToInt64() is 7 or 18)
+            ResumeRequested?.Invoke(this, EventArgs.Empty);
+
+        if (msg == Win32Interop.WM_HOTKEY && IsHotkeyRegistered && wParam.ToInt32() == _registration.Id)
         {
             HotkeyToggleRequested?.Invoke(this, EventArgs.Empty);
             handled = true;

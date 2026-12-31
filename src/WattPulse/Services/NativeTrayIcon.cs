@@ -81,14 +81,15 @@ public sealed class NativeTrayIcon : IDisposable
         var alertChanged = status.IsDischargeAlertActive != _isAlertIcon;
         _isAlertIcon = status.IsDischargeAlertActive;
 
-        var pdText = status.IsAcOnline
-            ? $"PD ~{status.PdInputWatts:0}W"
-            : LocalizationService.T("TrayTooltipBatOnly");
-        var batSign = status.NetBatteryWatts > 0 ? "+" : string.Empty;
-        var pctText = status.BatteryLevelPercent is { } pct ? $" ({pct:0}%)" : string.Empty;
+        var pdText = status.IsAcOnline == false
+            ? LocalizationService.T("TrayTooltipBatOnly")
+            : $"AC/PD {PowerDisplay.Input(status)}";
+        var pctText = status.BatteryLevelPercent is { } pct ? $" ({pct:0}%)" : "";
+        var eta = status.EstimatedTimeToEmpty is { } time
+            ? $" | {PowerCalculator.FormatTimeRemaining(time, LocalizationService.CurrentLanguage)}" : "";
         var tooltip =
-            $"WattPulse | {pdText} | {LocalizationService.T("TrayTooltipSys")} {status.SystemPowerWatts:0}W | " +
-            $"{LocalizationService.T("TrayTooltipBat")} {batSign}{status.NetBatteryWatts:0}W{pctText}";
+            $"WattPulse | {pdText} | {LocalizationService.T("TrayTooltipSys")} {PowerDisplay.SystemDraw(status)} | " +
+            $"{LocalizationService.T("TrayTooltipBat")} {PowerDisplay.Battery(status)}{pctText}{eta}";
 
         if (tooltip.Length > 127)
         {
