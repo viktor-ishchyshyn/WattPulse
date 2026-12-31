@@ -1,5 +1,11 @@
 # WattPulse
 
+[![CI](https://github.com/viktor-ishchyshyn/WattPulse/actions/workflows/ci.yml/badge.svg)](https://github.com/viktor-ishchyshyn/WattPulse/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/viktor-ishchyshyn/WattPulse?color=0ea5e9)](https://github.com/viktor-ishchyshyn/WattPulse/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-22c55e.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4.svg)](#download--installation)
+[![.NET 10](https://img.shields.io/badge/.NET-10.0%20WPF-512bd4.svg)](#building-from-source)
+
 **Lightweight Windows 11 desktop HUD for real-time laptop power monitoring and USB-C Power Delivery (PD) battery-drain protection.**
 
 Built with C# (.NET 10, WPF), the Windows battery API and LibreHardwareMonitorLib. WattPulse helps detect battery drain while a laptop is running from an external charger or power bank. It cannot identify the negotiated USB-C PD contract or measure power at the cable.
@@ -38,16 +44,7 @@ Built with C# (.NET 10, WPF), the Windows battery API and LibreHardwareMonitorLi
 
 The configured PD rating is a reference. Input turns amber from 92% of this value. The estimate can exceed the rating. Conversion losses and power used by the display, fans and accessories vary. A USB-C power meter can verify cable input. The ETA is for the **internal battery** at recent load and does not predict power bank runtime.
 
-### Changes in 1.2.0
-
-- CPU, GPU and battery measurements use the same averaging window on external power. Missing readings never become zero watts. A failed package update invalidates its sample. Sensors are reselected on each update.
-- Charge and discharge flags, signed rate and changes in remaining energy determine battery flow. Two or more consistent changes can identify a sign error or estimate flow if the rate is zero or missing. The capacity slope uses a linear fit over up to 60 seconds of actual sample times. Estimates take time to establish and depend on the resolution of the battery controller.
-- Relative capacities are kept out of watt calculations. Multiple system batteries use complete pack totals and capacity-weighted wear. The app discards history when batteries, power source or monitoring conditions change, after gaps, and on resume.
-- Sustained drain over 3 W on external power for at least 15 seconds triggers a red border and optional notification. This warns about battery drain without assuming a specific cause. Runtime is also visible when unplugged.
-- Calibration requires at least 15 seconds of stable, simultaneous observations. The proposed offset is the median of the individual discharge-minus-components values. Variation, unavailable sensors or a negative residual prevent calibration.
-- Settings preserve concurrent tray edits. A shortcut conflict keeps the previous shortcut active. A damaged configuration is backed up with an `.invalid` extension before replacement. A bounded error log is stored in `%LocalAppData%\WattPulse\WattPulse.log`.
-- Overlay and tray placement use the nearest monitor work area and persist exact startup coordinates across mixed-DPI displays. Task Scheduler entries are scoped to the user and executable directory. Only a matching legacy task is migrated when enabling startup.
-- Redesigned dark UI polish: whole-number watt display, live visual preview in Settings without closing on Save, dark Windows 11 unsaved-changes confirmation dialog, custom opacity slider, smooth Precision Touchpad scrolling in Settings and Diagnostics, and crisp vector tray logo rendering.
+For a full list of telemetry, reliability, and UI changes by version, see [CHANGELOG.md](CHANGELOG.md).
 
 ## Desktop features
 
@@ -75,6 +72,8 @@ Local release builds are written to `dist/`. Published builds are available from
 | **Portable Single-File** | `WattPulse-v1.2.0-win-x64-portable.exe` | Self-contained single `.exe`—no installation and no .NET runtime required. Stores `config.json` right next to the executable. |
 
 > **System Requirements:** Windows 10/11 (64-bit, `x64`), Administrator privileges (required for hardware MSR telemetry). No separate `.NET 10` runtime installation is required for the release binaries.
+>
+> **Windows SmartScreen Note:** Release executables are currently not code-signed with an EV certificate, so Windows Defender SmartScreen may display an *"Unknown publisher"* prompt on first launch (*More info → Run anyway*). You can verify binary integrity against `SHA256SUMS.txt` attached to each release or build directly from source below.
 
 ### Optional Prerequisite for CPU Package Power: PawnIO
 
@@ -152,6 +151,7 @@ The release script preserves existing versions, running processes and user setti
 
 ```text
 WattPulse/
+├── .github/workflows/ci.yml   # Windows x64 GitHub Actions build & test CI
 ├── src/WattPulse/
 │   ├── Assets/                # Multi-resolution app & alert icons (16–256 px)
 │   ├── Models/                # AppConfig, HardwareSnapshot, PowerStatus
@@ -161,7 +161,9 @@ WattPulse/
 │   └── Views/                 # OverlayWindow, TrayMenuWindow, SettingsWindow, DiagnosticsWindow, ConfirmDialog
 ├── tests/WattPulse.Tests/     # xUnit calculation, telemetry, WPF, settings, startup and hardware tests
 ├── installer/WattPulse.iss    # Bilingual (EN/UK) Inno Setup 6 script
-└── scripts/build-release.ps1  # End-to-end release build & SHA-256 packaging script
+├── scripts/build-release.ps1  # End-to-end release build & SHA-256 packaging script
+├── CHANGELOG.md               # Version history
+└── THIRD-PARTY-NOTICES.md     # Third-party license notices
 ```
 
 ---
@@ -169,4 +171,5 @@ WattPulse/
 ## License & Acknowledgments
 
 - Licensed under the [MIT License](LICENSE).
-- Uses [LibreHardwareMonitorLib](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (`MPL-2.0`) and [PawnIO](https://pawnio.eu/) for CPU/GPU sensor telemetry.
+- Third-party notices and attributions: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+- Uses [LibreHardwareMonitorLib](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (`MPL-2.0`) and optional [PawnIO](https://pawnio.eu/) for CPU/GPU sensor telemetry.
