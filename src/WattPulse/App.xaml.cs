@@ -32,6 +32,24 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        // Silent CLI hooks used by the Windows installer/uninstaller to manage the Task Scheduler entry.
+        if (e.Args.Length > 0)
+        {
+            if (e.Args.Any(a => a.Equals("--enable-autostart", StringComparison.OrdinalIgnoreCase)))
+            {
+                var (ok, _) = new StartupService().SetEnabled(true);
+                Shutdown(ok ? 0 : 1);
+                return;
+            }
+
+            if (e.Args.Any(a => a.Equals("--disable-autostart", StringComparison.OrdinalIgnoreCase)))
+            {
+                var (ok, _) = new StartupService().SetEnabled(false);
+                Shutdown(ok ? 0 : 1);
+                return;
+            }
+        }
+
         _configService = new ConfigService();
         var config = _configService.LoadOrCreate();
         LocalizationService.CurrentLanguage = config.Language;
@@ -52,6 +70,7 @@ public partial class App : Application
         }
 
         DispatcherUnhandledException += (_, args) => args.Handled = true;
+        SessionEnding += (_, _) => ShutdownApplication();
 
         _configService.ConfigChanged += OnConfigChanged;
         _configService.StartWatching();

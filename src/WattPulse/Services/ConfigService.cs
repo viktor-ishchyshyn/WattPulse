@@ -158,8 +158,50 @@ public sealed class ConfigService : IDisposable
         _lastSelfWriteUtc = DateTime.UtcNow;
     }
 
+    internal static bool IsInstalledProgramFilesDirectory(string directoryPath)
+    {
+        if (string.IsNullOrWhiteSpace(directoryPath))
+        {
+            return false;
+        }
+
+        var full = Path.GetFullPath(directoryPath)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        var pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+
+        return IsSubPathOf(full, pf) || IsSubPathOf(full, pf86);
+    }
+
+    private static bool IsSubPathOf(string candidate, string root)
+    {
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            return false;
+        }
+
+        var normalizedRoot = Path.GetFullPath(root)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        return candidate.Equals(normalizedRoot, StringComparison.OrdinalIgnoreCase)
+            || candidate.StartsWith(normalizedRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
     private static string ResolveDefaultConfigPath()
     {
+        // Installed builds under Program Files store user config in %LocalAppData%\WattPulse
+        // so upgrades/uninstalls keep user preferences cleanly separated from binaries.
+        if (IsInstalledProgramFilesDirectory(AppContext.BaseDirectory))
+        {
+            var appDataDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "WattPulse");
+            Directory.CreateDirectory(appDataDir);
+            return Path.Combine(appDataDir, "config.json");
+        }
+
+        // Portable builds keep config.json right next to WattPulse.exe.
         var portablePath = Path.Combine(AppContext.BaseDirectory, "config.json");
         try
         {

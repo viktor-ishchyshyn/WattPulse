@@ -1,35 +1,154 @@
 # WattPulse
 
-Легка настільна утиліта для Windows 11 (C#, .NET 10, WPF) для моніторингу реального енергоспоживання ноутбука та контролю розряду батареї при живленні від павербанка (USB-C PD 65W / 100W) або блока живлення.
+**Lightweight Windows 11 desktop HUD for real-time laptop power monitoring and USB-C Power Delivery (PD) battery-drain protection.**
 
-## Основні можливості
+Built with C# (`.NET 10`, WPF), native Win32 kernel battery IOCTLs, and `LibreHardwareMonitorLib`. Designed specifically for gaming and working on laptops powered by 65W–100W USB-C PD power banks or chargers—so you immediately know how many watts you are pulling, whether your battery is charging or silently draining, and how much runtime remains before the battery runs dry.
 
-- **Моніторинг сенсорів у реальному часі** через `LibreHardwareMonitorLib` (0.9.6):
-  - `CPU Package Power` (Intel RAPL — вже включає iGPU Intel UHD, тому вбудована графіка не рахується двічі).
-  - `GPU Power / GPU Package` для дискретної відеокарти (NVIDIA RTX / AMD).
-  - Швидкість заряду / розряду батареї, рівень заряду (%) та залишкова ємність (Wh).
-- **Згладжування та точний розрахунок живлення**:
-  - Налаштовуване вікно згладжування (`SmoothingWindowSeconds = 6 с`), яке синхронізує швидкі стрибки CPU/GPU із плавним оновленням контролера батареї.
-  - Швидкі пресети ліміту живлення (**45 W / 65 W / 100 W / 120 W**) прямо в меню трею та в налаштуваннях.
-  - Калібрування `BaseSystemOffset` в 1 клік під час роботи від батареї.
-- **Сучасний інтерфейс Windows 11**:
-  - Компактний ігровий оверлей (`Topmost`, прозорий для кліків `WS_EX_TRANSPARENT`, перетягування через `Alt` + миша з магнітним прилипанням до країв, 3 розміри: *Компакт / Стандарт / Великий*).
-  - Сучасне темне flyout-меню системного трею з міні-дашбордом, перемикачами, вибором мови та пресетами (повністю без `System.Windows.Forms`).
-  - Вбудована багатороздільна іконка застосунку (16–256 px) для `.exe`, панелі завдань, Диспетчера завдань і трею.
-  - Підтримка двох мов: **Українська** та **English** (перемикається миттєво без перезапуску).
-  - **Налаштовувана глобальна гаряча клавіша** (інтерактивний запис у налаштуваннях із перевіркою конфліктів, за замовчуванням `Alt + W`).
-- **Захист від непомітного розряду без світла**:
-  - Якщо при підключеному живленні батарея розряджається `> 3 W` понад `15 секунд` поспіль, рамка оверлея починає пульсувати червоним, показується орієнтовний час до повного розряду та (опціонально) сповіщення в треї.
-- **Автозапуск із Windows без UAC** через Планувальник завдань Windows (`RunLevel=HighestAvailable`, із дозволом запуску від батареї).
-- **Оптимізована пам'ять**: вимкнено буфер історії сенсорів у `LibreHardwareMonitorLib` (`ValuesTimeWindow = TimeSpan.Zero`), прибрано `System.Windows.Forms`, прибрано важкий `DropShadowEffect`, додано кешування сенсорів і автоматичне підрізання Working Set.
+---
 
-## Драйвер PawnIO для Intel CPU Package Power
+## Screenshots
 
-`LibreHardwareMonitorLib 0.9.6` використовує підписаний драйвер **[PawnIO](https://pawnio.eu/)** замість старого `WinRing0`. Статус драйвера та живі сенсори можна переглянути у **Діагностиці сенсорів**.
+<table>
+  <tr>
+    <td align="center" valign="top">
+      <img src="docs/screenshots/overlay-ac.png" alt="WattPulse Overlay on AC/PD Power" width="240" /><br />
+      <sub><b>Overlay (AC / USB-C PD)</b></sub>
+      <br /><br />
+      <img src="docs/screenshots/overlay-battery.png" alt="WattPulse Overlay on Battery" width="240" /><br />
+      <sub><b>Overlay (Battery Mode)</b></sub>
+    </td>
+    <td align="center" valign="top">
+      <img src="docs/screenshots/tray-flyout.png" alt="WattPulse Windows 11 System Tray Flyout" width="300" /><br />
+      <sub><b>Windows 11 System Tray Flyout</b></sub>
+    </td>
+  </tr>
+</table>
 
-## Збірка та тести
+---
+
+## Features
+
+- **Real-Time Power Breakdown**
+  - **Input (PD):** Estimated power drawn from your USB-C PD power bank or AC charger (`System + Net Battery`), automatically reading `0 W (Bat)` when unplugged.
+  - **System:** Total laptop consumption (`CPU Package + discrete GPU + BaseSystemOffset` on AC/PD, or direct EC battery discharge rate when unplugged). Intel integrated GPU power is intentionally not double-counted when Intel RAPL `CPU Package` already includes it.
+  - **Battery:** Live charge/discharge flow (**green `+W`** charging, **yellow `0 W`** balanced, **red `-W`** draining) alongside state-of-charge (`%`).
+- **Accurate Kernel Battery Direction & EC Firmware Guard**
+  - Reads battery status directly from Windows via `IOCTL_BATTERY_QUERY_STATUS`, inspecting `BATTERY_STATUS.PowerState` (`BATTERY_DISCHARGING` / `BATTERY_CHARGING`) instead of relying solely on signed rate fields.
+  - Includes a physical energy-trend safeguard (`RemainingCapacity` in `mWh`) that automatically detects and corrects inverted positive discharge rates on quirky laptop EC firmware (such as ASUS laptops under USB-C PD hybrid load).
+- **Power-Bank Drain Protection**
+  - If your laptop is plugged in (`AC / USB-C PD`) and the battery drains faster than **3 W** for more than **15 consecutive seconds**, the overlay border pulses red, displays the smoothed estimated time to empty, turns the tray icon red, and optionally sends a subtle tray alert.
+- **Unobtrusive Borderless Gaming Overlay**
+  - Frameless, translucent, `Topmost` HUD engineered to stay visible above **Windowed Borderless** games without stealing focus (`WS_EX_NOACTIVATE`) or cluttering `Alt+Tab` (`WS_EX_TOOLWINDOW`).
+  - **Click-through by default** (`WS_EX_TRANSPARENT`). Hold **`Alt`** and hover over the overlay to drag it (with magnetic edge snapping), or toggle Move Mode from the system tray.
+  - **Customizable global hotkey** (default `Alt + W`, interactive shortcut recorder with conflict detection).
+  - Three overlay size presets (**Compact / Normal / Large**) and configurable background opacity.
+- **Modern Windows 11 Tray Flyout & Dark UI**
+  - Native Win32 `Shell_NotifyIconW` tray integration (zero `System.Windows.Forms` overhead, survives Explorer restarts) paired with a modern dark WPF tray flyout showing a live mini-dashboard, toggle switches, quick PD limit presets (`65W / 100W / 120W`), and instant **English / Ukrainian** language switching.
+  - One-click **BaseSystemOffset calibration** while running on battery.
+  - **Elevated Autostart without UAC prompts** via Windows Task Scheduler (`RunLevel=HighestAvailable`, configured to run even when booting on battery).
+- **Low Resource Footprint**
+  - Disables `LibreHardwareMonitorLib` sensor history ring buffers (`ValuesTimeWindow = TimeSpan.Zero`), caches active power sensors, avoids software `DropShadowEffect` blur bitmaps, uses low-memory Workstation GC, and trims working set automatically.
+
+---
+
+## Download & Installation
+
+Grab the latest release from the [Releases](https://github.com/viktor-ishchyshyn/WattPulse/releases/latest) page:
+
+| Package | File | Description |
+|---|---|---|
+| **Windows Installer** *(recommended)* | `WattPulse-v1.1.0-win-x64-setup.exe` | Standard Windows 11 setup (`Program Files\WattPulse`), Start Menu / optional Desktop shortcuts, optional no-UAC autostart, clean uninstaller. Stores settings in `%LocalAppData%\WattPulse\config.json`. |
+| **Portable Single-File** | `WattPulse-v1.1.0-win-x64-portable.exe` | Self-contained single `.exe`—no installation and no .NET runtime required. Stores `config.json` right next to the executable. |
+
+> **System Requirements:** Windows 10/11 (64-bit, `x64`), Administrator privileges (required for hardware MSR telemetry). No separate `.NET 10` runtime installation is required for the release binaries.
+
+### Optional Prerequisite for CPU Package Power: PawnIO
+
+Starting with `LibreHardwareMonitorLib 0.9.6`, the legacy `WinRing0` kernel driver (frequently blocked by Windows Defender) was replaced with the signed **[PawnIO](https://pawnio.eu/)** driver.
+
+- **Battery & NVIDIA/AMD discrete GPU** power sensors work immediately out of the box.
+- To read **Intel/AMD CPU Package Power**, install the signed driver from **[pawnio.eu](https://pawnio.eu/)**.
+- You can verify driver status and inspect every live sensor anytime via **Tray Icon → Sensor Diagnostics...**.
+
+---
+
+## Usage & Controls
+
+| Action | How |
+|---|---|
+| **Show / Hide Overlay** | Press **`Alt + W`** (customizable in Settings) or double-click the tray icon |
+| **Move Overlay** | Hold **`Alt`**, hover over the HUD, and drag with left mouse button (or enable *Move Overlay Mode* in the tray menu; right-click the HUD to lock) |
+| **Open Quick Menu** | Left- or right-click the lightning icon in the system tray |
+| **Calibrate `BaseSystemOffset`** | Unplug power for ~20 seconds at normal screen brightness → open **Settings** → click **Apply** on the live battery calibration hint |
+| **Switch Language** | Toggle **UA / EN** instantly in the tray flyout or Settings |
+
+---
+
+## Configuration (`config.json`)
+
+WattPulse creates `config.json` automatically and hot-reloads manual edits on the fly:
+
+- **Installed build:** `%LocalAppData%\WattPulse\config.json`
+- **Portable build:** `config.json` next to `WattPulse.exe`
+
+```json
+{
+  "Language": "uk",
+  "ToggleHotkey": "Alt+W",
+  "BaseSystemOffset": 10,
+  "PdLimitWatts": 65,
+  "RefreshIntervalSeconds": 2,
+  "SmoothingWindowSeconds": 6,
+  "DischargeAlertThresholdWatts": 3,
+  "DischargeAlertDelaySeconds": 15,
+  "BatteryBalanceDeadbandWatts": 0.5,
+  "OverlayLeft": null,
+  "OverlayTop": null,
+  "OverlayOpacity": 0.88,
+  "OverlayScale": "Normal",
+  "ShowComponentBreakdown": false,
+  "SnapToScreenEdges": true,
+  "NotifyOnDischargeAlert": true,
+  "StartHidden": false
+}
+```
+
+---
+
+## Building from Source
+
+**Prerequisites:** `.NET 10 SDK` (or newer) on Windows; **Inno Setup 6** for building the setup installer.
 
 ```powershell
+# Build & run unit tests
 dotnet build WattPulse.sln -c Release
 dotnet test WattPulse.sln -c Release
+
+# Build both release artifacts (portable EXE + Inno Setup installer + SHA256SUMS.txt) into dist/
+.\scripts\build-release.ps1 -Version 1.1.0
 ```
+
+---
+
+## Project Structure
+
+```text
+WattPulse/
+├── src/WattPulse/
+│   ├── Assets/                # Multi-resolution app & alert icons (16–256 px)
+│   ├── Models/                # AppConfig, HardwareSnapshot, PowerStatus
+│   ├── Services/              # WindowsBatteryReader (IOCTL), HardwareMonitorService,
+│   │                          # PowerCalculator, ConfigService, StartupService,
+│   │                          # NativeTrayIcon, HotkeyParser, LocalizationService, Win32Interop
+│   └── Views/                 # OverlayWindow, TrayMenuWindow, SettingsWindow, DiagnosticsWindow
+├── tests/WattPulse.Tests/     # xUnit tests (calculator, EC sign guard, hotkeys, config, startup, live smoke)
+├── installer/WattPulse.iss    # Bilingual (EN/UK) Inno Setup 6 script
+└── scripts/build-release.ps1  # End-to-end release build & SHA-256 packaging script
+```
+
+---
+
+## License & Acknowledgments
+
+- Licensed under the [MIT License](LICENSE).
+- Uses [LibreHardwareMonitorLib](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (`MPL-2.0`) and [PawnIO](https://pawnio.eu/) for CPU/GPU sensor telemetry.

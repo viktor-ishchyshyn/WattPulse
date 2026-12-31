@@ -73,6 +73,14 @@ public sealed class ConfigAndStartupTests : IDisposable
     }
 
     [Fact]
+    public void ConfigService_DistinguishesInstalledProgramFilesFromPortableFolder()
+    {
+        var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        Assert.True(ConfigService.IsInstalledProgramFilesDirectory(Path.Combine(pf, "WattPulse")));
+        Assert.False(ConfigService.IsInstalledProgramFilesDirectory(@"C:\Tools\WattPulsePortable"));
+    }
+
+    [Fact]
     public void StartupService_BuildTaskXml_SetsHighestPrivilegesAndAllowsBatteryStartup()
     {
         var xml = StartupService.BuildTaskXml(
