@@ -34,16 +34,15 @@ public sealed class OverlayPositionProbeTests
             var w = new OverlayWindow(cfg);
             var log = new System.Text.StringBuilder();
             var rendered = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var completed = false;
 
-            w.SourceInitialized += (_, _) =>
-                log.AppendLine($"SourceInit: Left={w.Left}, Top={w.Top}, Px=({w.PixelPosition?.X},{w.PixelPosition?.Y})");
-            w.Loaded += (_, _) =>
-                log.AppendLine($"Loaded:     Left={w.Left}, Top={w.Top}, Px=({w.PixelPosition?.X},{w.PixelPosition?.Y})");
-            w.ContentRendered += (_, _) =>
+            void FinishAndVerify(string trigger)
             {
+                if (completed) return;
+                completed = true;
                 try
                 {
-                    log.AppendLine($"Rendered:   Left={w.Left}, Top={w.Top}, Px=({w.PixelPosition?.X},{w.PixelPosition?.Y})");
+                    log.AppendLine($"{trigger,-10}  Left={w.Left}, Top={w.Top}, Px=({w.PixelPosition?.X},{w.PixelPosition?.Y})");
                     var calc = new PowerCalculator();
                     var st = calc.Compute(new HardwareSnapshot
                     {
@@ -58,19 +57,44 @@ public sealed class OverlayPositionProbeTests
                     w.UpdateLayout();
                     log.AppendLine($"Updated:    Left={w.Left}, Top={w.Top}, Px=({w.PixelPosition?.X},{w.PixelPosition?.Y})");
                     var px = w.PixelPosition;
-                    w.CloseForShutdown();
                     rendered.TrySetResult($"{log}FINAL_PX=({px?.X},{px?.Y})");
                 }
                 catch (Exception ex)
                 {
-                    w.CloseForShutdown();
                     rendered.TrySetException(ex);
                 }
-            };
+            }
 
-            w.Show();
-            return await rendered.Task;
-        }, timeoutSeconds: 10);
+            w.SourceInitialized += (_, _) =>
+                log.AppendLine($"SourceInit: Left={w.Left}, Top={w.Top}, Px=({w.PixelPosition?.X},{w.PixelPosition?.Y})");
+            w.Loaded += (_, _) =>
+            {
+                log.AppendLine($"Loaded:     Left={w.Left}, Top={w.Top}, Px=({w.PixelPosition?.X},{w.PixelPosition?.Y})");
+                // On headless Windows Server CI runners without DWM composition, AllowsTransparency windows
+                // may not raise ContentRendered promptly; fall back once layout/render idle settles.
+                var fallback = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.ApplicationIdle)
+                {
+                    Interval = TimeSpan.FromMilliseconds(500)
+                };
+                fallback.Tick += (_, _) =>
+                {
+                    fallback.Stop();
+                    FinishAndVerify("Idle:");
+                };
+                fallback.Start();
+            };
+            w.ContentRendered += (_, _) => FinishAndVerify("Rendered:");
+
+            try
+            {
+                w.Show();
+                return await rendered.Task;
+            }
+            finally
+            {
+                w.CloseForShutdown();
+            }
+        }, timeoutSeconds: 15);
 
         _output.WriteLine(report);
         Assert.Contains("FINAL_PX=(6,6)", report);
@@ -277,8 +301,18 @@ public sealed class OverlayPositionProbeTests
     public async Task WpfTestHost_TimeoutCoversSynchronousDispatcherWork()
     {
         await WpfTestHost.RunAsync(() => { });
-        await Assert.ThrowsAsync<TimeoutException>(() =>
-            WpfTestHost.RunAsync(() => Thread.Sleep(1500), timeoutSeconds: 1));
+        using var release = new ManualResetEventSlim(false);
+        try
+        {
+            await Assert.ThrowsAsync<TimeoutException>(() =>
+                WpfTestHost.RunAsync(() => release.Wait(TimeSpan.FromSeconds(5)), timeoutSeconds: 1));
+        }
+        finally
+        {
+            release.Set();
+            // Ensure the shared STA dispatcher is completely idle before the next test runs.
+            await WpfTestHost.RunAsync(() => { });
+        }
     }
 
     private sealed class DummyTasks : IStartupTasks
