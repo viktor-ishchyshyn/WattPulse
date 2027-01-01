@@ -37,6 +37,10 @@ internal static class BatteryTelemetry
         var charging = packs.Any(b => b.IsChargingFlag);
         var discharging = packs.Any(b => b.IsDischargingFlag);
         var single = packs.Count == 1 ? packs[0] : null;
+        var combinedFlags = packs.Aggregate(0u, (acc, b) => acc | b.PowerStateFlags);
+        int? rawSignedRate = packs.All(b => b.RawSignedRateMilliwatts != int.MinValue)
+            ? packs.Sum(b => b.RawSignedRateMilliwatts)
+            : single?.RawSignedRateMilliwatts;
 
         return new HardwareSnapshot
         {
@@ -53,6 +57,9 @@ internal static class BatteryTelemetry
                 : single?.ChargeLevelPercent ?? system.BatteryLifePercent,
             BatteryDegradationPercent = full > 0 && design > 0
                 ? Math.Clamp(100 * (1 - full.Value / design.Value), 0, 100) : null,
+            BatteryPowerStateFlags = combinedFlags,
+            BatteryRawSignedRateMilliwatts = rawSignedRate,
+            BatteryVoltageVolts = single?.VoltageVolts,
             WindowsEstimatedRunTimeSeconds = system.BatteryLifeTimeSeconds ?? single?.EstimatedRunTimeSeconds
         };
     }

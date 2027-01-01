@@ -3,9 +3,9 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="WattPulse — Діагностика сенсорів"
         Icon="pack://application:,,,/WattPulse;component/Assets/wattpulse.ico"
-        Width="780"
-        Height="540"
-        MinWidth="640"
+        Width="860"
+        Height="560"
+        MinWidth="680"
         MinHeight="400"
         WindowStartupLocation="CenterScreen"
         Background="#0B111E"
@@ -133,11 +133,11 @@
                     </Style>
                 </DataGrid.CellStyle>
                 <DataGrid.Columns>
-                    <DataGridTextColumn x:Name="ColType" Header="Тип" Binding="{Binding HardwareType}" Width="96" />
-                    <DataGridTextColumn x:Name="ColDevice" Header="Пристрій" Binding="{Binding HardwareName}" Width="*" />
-                    <DataGridTextColumn x:Name="ColCategory" Header="Категорія" Binding="{Binding SensorType}" Width="90" />
-                    <DataGridTextColumn x:Name="ColSensor" Header="Сенсор" Binding="{Binding SensorName}" Width="168" />
-                    <DataGridTextColumn x:Name="ColValue" Header="Значення" Binding="{Binding ValueDisplay}" Width="112" />
+                    <DataGridTextColumn x:Name="ColType" Header="Тип" Binding="{Binding HardwareType}" Width="0.95*" MinWidth="74" />
+                    <DataGridTextColumn x:Name="ColDevice" Header="Пристрій" Binding="{Binding HardwareName}" Width="2.35*" MinWidth="150" />
+                    <DataGridTextColumn x:Name="ColCategory" Header="Категорія" Binding="{Binding SensorType}" Width="0.90*" MinWidth="74" />
+                    <DataGridTextColumn x:Name="ColSensor" Header="Сенсор" Binding="{Binding SensorName}" Width="1.75*" MinWidth="132" />
+                    <DataGridTextColumn x:Name="ColValue" Header="Значення" Binding="{Binding ValueDisplay}" Width="2.05*" MinWidth="175" />
                 </DataGrid.Columns>
             </DataGrid>
         </Border>

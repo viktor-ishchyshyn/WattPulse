@@ -41,9 +41,35 @@ public sealed class PowerCalculator
             cfg.SmoothingWindowSeconds, cfg.DischargeAlertThresholdWatts,
             cfg.DischargeAlertDelaySeconds, cfg.BatteryBalanceDeadbandWatts);
 
-        if (_stream != stream || (_lastTimestamp is { } last &&
-            (now <= last || (now - last).TotalSeconds > 2.5 * stream.Refresh)))
+        if (_stream != stream || (_lastTimestamp is { } prevTime && now <= prevTime))
+        {
             Reset();
+        }
+        else if (_lastTimestamp is { } last)
+        {
+            var gapSeconds = (now - last).TotalSeconds;
+            var fullResetGap = Math.Max(45.0, 10.0 * stream.Refresh);
+            var smoothResetGap = 2.5 * stream.Refresh;
+
+            if (gapSeconds > fullResetGap)
+            {
+                // Long gap (e.g. sleep/hibernate without WM_POWERBROADCAST): discard all history.
+                Reset();
+            }
+            else if (gapSeconds > smoothResetGap)
+            {
+                // Moderate polling stall under 100% CPU/GPU stress: drop stale smoothing/calibration
+                // samples, but preserve BatteryTrend (which uses real timestamps) so inverted-sign
+                // detection survives 5-25 s sensor contention.
+                _window.Clear();
+                _calibration.Clear();
+                if (gapSeconds > 30.0)
+                {
+                    _drainStart = null;
+                    _discharge.Clear();
+                }
+            }
+        }
         _stream = stream;
         _lastTimestamp = now;
 

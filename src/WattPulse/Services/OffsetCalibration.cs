@@ -21,15 +21,16 @@ internal sealed class OffsetCalibration
         }
 
         _samples.Enqueue(new Sample(now, components.Value, draw.Value));
-        while (_samples.Count > 32 || (now - _samples.Peek().At).TotalSeconds > 22)
+        while (_samples.Count > 32 || (now - _samples.Peek().At).TotalSeconds > 18)
             _samples.Dequeue();
 
-        if (_samples.Count < 4 || (now - _samples.Peek().At).TotalSeconds < 15) return null;
+        if (_samples.Count < 4 || (now - _samples.Peek().At).TotalSeconds < 14) return null;
 
-        // Do not turn a load transition or a delayed EC response into a permanent offset.
-        if (_samples.Max(s => s.Draw) - _samples.Min(s => s.Draw) > 5 ||
-            _samples.Max(s => s.Components) - _samples.Min(s => s.Components) > 5 ||
-            _samples.Max(s => s.Offset) - _samples.Min(s => s.Offset) > 3) return null;
+        // Do not turn a load transition or a delayed EC response into a permanent offset,
+        // while still tolerating normal ~2-4 W desktop idle jitter on battery.
+        if (_samples.Max(s => s.Draw) - _samples.Min(s => s.Draw) > 6 ||
+            _samples.Max(s => s.Components) - _samples.Min(s => s.Components) > 6 ||
+            _samples.Max(s => s.Offset) - _samples.Min(s => s.Offset) > 4.5) return null;
 
         var sorted = _samples.Select(s => s.Offset).Order().ToArray();
         return Math.Round((sorted[(sorted.Length - 1) / 2] + sorted[sorted.Length / 2]) / 2, 1);

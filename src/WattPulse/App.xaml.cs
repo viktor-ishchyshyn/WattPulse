@@ -23,6 +23,8 @@ public partial class App : Application
     private DiagnosticsWindow? _diagnosticsWindow;
 
     private CancellationTokenSource? _pollingCts;
+    private Thread? _pollingThread;
+    private int _uiUpdateQueued;
     private PowerStatus? _lastStatus;
     private bool _manualDragUnlocked;
     private bool _dischargeAlertNotified;
@@ -173,10 +175,13 @@ public partial class App : Application
         _pollingCts = new CancellationTokenSource();
         var token = _pollingCts.Token;
 
-        _ = Task.Run(async () =>
+        // Run sensor polling on a dedicated AboveNormal background thread so heavy 100% CPU/GPU
+        // workloads (games or stress tests) do not starve ThreadPool scheduling or delay alerts.
+        _pollingThread = new Thread(() =>
         {
             while (!token.IsCancellationRequested)
             {
+                var tickStarted = Environment.TickCount64;
                 try
                 {
                     if (_hardwareService is not null && _calculator is not null && _configService is not null)
@@ -202,29 +207,41 @@ public partial class App : Application
                         var status = _calculator.Compute(snapshot, config);
                         _lastStatus = status;
 
-                        await Dispatcher.InvokeAsync(() =>
+                        // Never block the hardware polling thread waiting for a congested UI thread.
+                        if (Interlocked.Exchange(ref _uiUpdateQueued, 1) == 0)
                         {
-                            if (_isShuttingDown)
+                            _ = Dispatcher.BeginInvoke(() =>
                             {
-                                return;
-                            }
+                                Interlocked.Exchange(ref _uiUpdateQueued, 0);
+                                if (_isShuttingDown)
+                                {
+                                    return;
+                                }
 
-                            _overlayWindow?.UpdateStatus(status, config);
-                            _trayIcon?.UpdateStatus(status);
-                            _settingsWindow?.UpdateLiveStatus(status);
+                                var latestStatus = _lastStatus;
+                                var latestConfig = _configService?.Current ?? config;
+                                if (latestStatus is null)
+                                {
+                                    return;
+                                }
 
-                            if (_trayMenu is { IsVisible: true })
-                            {
-                                _trayMenu.RefreshContent(
-                                    status,
-                                    config,
-                                    _overlayWindow?.IsVisible == true,
-                                    _manualDragUnlocked,
-                                    StartupState);
-                            }
+                                _overlayWindow?.UpdateStatus(latestStatus, latestConfig);
+                                _trayIcon?.UpdateStatus(latestStatus);
+                                _settingsWindow?.UpdateLiveStatus(latestStatus);
 
-                            HandleDischargeAlertNotification(status, config);
-                        }, DispatcherPriority.Normal, token);
+                                if (_trayMenu is { IsVisible: true })
+                                {
+                                    _trayMenu.RefreshContent(
+                                        latestStatus,
+                                        latestConfig,
+                                        _overlayWindow?.IsVisible == true,
+                                        _manualDragUnlocked,
+                                        StartupState);
+                                }
+
+                                HandleDischargeAlertNotification(latestStatus, latestConfig);
+                            }, DispatcherPriority.Normal);
+                        }
 
                         // Gentle periodic trim every 5 minutes to keep background RAM minimal.
                         if ((DateTime.UtcNow - _lastMemoryTrimUtc).TotalMinutes >= 5.0)
@@ -245,17 +262,21 @@ public partial class App : Application
                     AppLog.Warn("Monitoring cycle failed.", ex);
                 }
 
-                var intervalSec = _configService?.Current.RefreshIntervalSeconds ?? 2.0;
-                try
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(intervalSec), token);
-                }
-                catch (OperationCanceledException)
+                var intervalMs = (int)Math.Round((_configService?.Current.RefreshIntervalSeconds ?? 2.0) * 1000.0);
+                var elapsedMs = (int)Math.Clamp(Environment.TickCount64 - tickStarted, 0, intervalMs);
+                var remainingMs = Math.Max(250, intervalMs - elapsedMs);
+                if (token.WaitHandle.WaitOne(remainingMs))
                 {
                     break;
                 }
             }
-        }, token);
+        })
+        {
+            IsBackground = true,
+            Priority = ThreadPriority.AboveNormal,
+            Name = "WattPulse.Monitor"
+        };
+        _pollingThread.Start();
     }
 
     private void HandleDischargeAlertNotification(PowerStatus status, AppConfig config)

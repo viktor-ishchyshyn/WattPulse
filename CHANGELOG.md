@@ -4,6 +4,22 @@ All notable changes to **WattPulse** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.2] - 2027-01-02
+
+### Fixed
+- **Sustained stress-test stability (`PowerCalculator` + `App`)**:
+  - Separated heavy-load polling stalls (`5–30 s` during 100% CPU/GPU stress tests) from real sleep/hibernation gaps (`> 45 s`), preventing false `Reset()` calls that wiped `BatteryTrend` sign correction and reset the 15-second discharge alert timer under full load.
+  - Moved the sensor polling loop to a dedicated `AboveNormal`-priority background thread (`WattPulse.Monitor`) with non-blocking UI dispatch (`BeginInvoke`) and interval-compensated timing so 100% CPU/GPU workloads do not starve telemetry polling.
+- **ASUS EC sign-inversion hardening (`BatteryTrend`)**:
+  - Stopped clearing energy history when `Charging` flag flickers to `Unknown` for a single tick while battery energy is dropping.
+  - Added prompt sign-flip detection for a single large coarse capacity drop (`≥ 150 mWh`) contradicting an active high charge claim.
+  - Added a verbatim real-hardware replay regression test captured from an ASUS Vivobook 16X `K3605ZC` (`A32-K55`) power-bank stress test.
+- **Settings calibration UX (`OffsetCalibration` + `AppStyles.xaml`)**:
+  - Tuned on-battery stability window (`14–18 s`) and real desktop idle tolerance so `BaseSystemOffset` calibration activates reliably after opening Settings on battery.
+  - Added a proper disabled visual state to `SecondaryButtonStyle` so inactive buttons (such as **Apply** while calibrating) look clearly disabled, and clarified the on-battery calibration waiting message.
+- **Sensor Diagnostics table layout (`DiagnosticsWindow.xaml`)**:
+  - Switched all five columns to proportional star widths with wider value column and `860×560` default window size so long values (`PowerOnline | Charging (0x5)`, `mWh / Wh`) fit without clipping and all columns scale together on resize.
+
 ## [1.2.1] - 2027-01-01
 
 ### Fixed
@@ -66,6 +82,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - Initial `.NET 10` WPF implementation of WattPulse with `LibreHardwareMonitorLib 0.9.6`, elevated `app.manifest`, click-through borderless gaming overlay (`Alt` drag + `Alt+W` toggle), sustained battery-drain alert, `config.json` hot reload, Task Scheduler autostart, and core unit tests.
 
+[1.2.2]: https://github.com/viktor-ishchyshyn/WattPulse/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/viktor-ishchyshyn/WattPulse/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/viktor-ishchyshyn/WattPulse/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/viktor-ishchyshyn/WattPulse/compare/8735907...v1.1.0

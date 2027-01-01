@@ -572,4 +572,196 @@ public sealed class PowerRegressionTests
         }
         Assert.True(alerted, $"No alert with missing rate every {gapEverySeconds} s");
     }
+
+    [Fact]
+    public void BatteryTelemetryPreservesRawFlagsSignedRateAndVoltageForCsvDiagnostics()
+    {
+        var agg = BatteryTelemetry.Aggregate(
+            [new RawBatteryReading("A32-K55", 0x1 | 0x4, true, true, false, 30000, 30.0, 0.0, 13.9, 29.1, 50.0, 47.8, 41.8, 11.4, null, "b:1")],
+            new SystemPowerInfo(true, 48, null));
+        Assert.Equal(BatteryFlowState.Charging, agg.BatteryDirectionHint);
+        Assert.Equal(30000, agg.BatteryRawSignedRateMilliwatts);
+        Assert.Equal(0x5u, agg.BatteryPowerStateFlags);
+        Assert.Equal(11.4, agg.BatteryVoltageVolts);
+    }
+
+    [Fact]
+    public void ChargingFlagFlickerToUnknownDoesNotWipeInvertedDrainDetection()
+    {
+        bool flipped = false;
+        for (int t = 0; t <= 40; t += 2)
+        {
+            var hint = t % 6 == 0 ? BatteryFlowState.Unknown : BatteryFlowState.Charging;
+            var snap = Sample(t, 30, 14.0 - t * 30.0 / 3600.0, ac: true, cpu: 43, gpu: 30) with
+            {
+                BatteryDirectionHint = hint
+            };
+            var s = Read(snap);
+            if (t >= 14)
+            {
+                Assert.True(s.IsBatterySignCorrected, $"Expected sign flip at t={t}s, got net={s.NetBatteryWatts}");
+                Assert.Equal(-30.0, s.NetBatteryWatts);
+                Assert.Equal(53.0, s.PdInputWatts);
+                flipped = true;
+            }
+        }
+        Assert.True(flipped);
+    }
+
+    [Fact]
+    public void SingleLargeCoarseCapacityDropFlipsInvertedChargeClaimPromptlyAndReleasesOnRecovery()
+    {
+        // Prior gentle charging up to t=10s, then hybrid drain starts with EC falsely reporting +30 W
+        // and updating RemainingWh only once at t=24s by a single coarse -290 mWh (~1%) chunk.
+        for (int t = 0; t <= 10; t += 2)
+        {
+            Read(Sample(t, 15, 13.900 + t * 0.002, ac: true, cpu: 15, gpu: 5) with
+            {
+                BatteryDirectionHint = BatteryFlowState.Charging
+            });
+        }
+
+        PowerStatus? flippedStatus = null;
+        for (int t = 12; t <= 34; t += 2)
+        {
+            double wh = t < 24 ? 13.920 : 13.630; // Single -290 mWh drop at t=24s
+            var s = Read(Sample(t, 30, wh, ac: true, cpu: 43, gpu: 30) with
+            {
+                BatteryDirectionHint = BatteryFlowState.Charging
+            });
+            if (t >= 30) flippedStatus = s;
+        }
+
+        Assert.NotNull(flippedStatus);
+        Assert.True(flippedStatus!.IsBatterySignCorrected);
+        Assert.Equal(-30.0, flippedStatus.NetBatteryWatts);
+        Assert.Equal(53.0, flippedStatus.PdInputWatts);
+
+        // First genuine +2 mWh upward step releases the correction immediately.
+        var recovered = Read(Sample(36, 15, 13.632, ac: true, cpu: 10, gpu: 5) with
+        {
+            BatteryDirectionHint = BatteryFlowState.Charging
+        });
+        Assert.False(recovered.IsBatterySignCorrected);
+        Assert.Equal(15.0, recovered.NetBatteryWatts);
+    }
+
+    [Fact]
+    public void RealAsusK3605zcPowerBankStressTraceStaysSignCorrectedAndAlertsAcrossPollingStalls()
+    {
+        // Verbatim raw telemetry captured on ASUS Vivobook 16X K3605ZC (A32-K55) during
+        // unplugged idle -> plugged idle -> AIDA64 stress test on power bank (with 5-14 s stalls) -> recovery.
+        (double Sec, bool Ac, double Cpu, double Gpu, uint Flags, int RateMw, double Wh)[] trace =
+        [
+            (0.000, false, 9.304, 11.375, 0x2, -28655, 18.017),
+            (2.742, false, 8.952, 11.356, 0x2, -28184, 17.982),
+            (5.484, false, 9.125, 11.469, 0x2, -28355, 17.958),
+            (8.224, false, 7.997, 11.438, 0x2, -28015, 17.934),
+            (10.956, false, 9.107, 11.467, 0x2, -26651, 17.911),
+            (13.679, false, 7.375, 11.532, 0x2, -27419, 17.899),
+            (16.417, false, 7.258, 11.375, 0x2, -26880, 17.875),
+            (19.141, false, 7.294, 11.560, 0x2, -26054, 17.839),
+            // Plugged into power bank (idle charging)
+            (51.474, true, 7.729, 9.716, 0x5, 1415, 17.530),
+            (54.028, true, 14.302, 8.152, 0x5, 3604, 17.542),
+            (56.602, true, 17.027, 11.451, 0x5, 5263, 17.542),
+            (58.848, true, 17.017, 10.458, 0x5, 5697, 17.554),
+            (61.189, true, 17.516, 11.020, 0x5, 7311, 17.578),
+            (63.957, true, 16.293, 11.425, 0x5, 8163, 17.578),
+            (66.218, true, 12.045, 10.572, 0x5, 9967, 17.602),
+            (68.974, true, 8.890, 8.198, 0x5, 11960, 17.614),
+            (71.246, true, 12.079, 10.611, 0x5, 13181, 17.625),
+            (74.004, true, 7.910, 8.265, 0x5, 14907, 17.649),
+            (76.234, true, 12.322, 10.627, 0x5, 15332, 17.661),
+            (79.016, true, 9.901, 8.278, 0x5, 16286, 17.661),
+            (81.304, true, 12.436, 10.622, 0x5, 17151, 17.685),
+            (84.052, true, 9.498, 8.242, 0x5, 17985, 17.720),
+            (86.314, true, 8.364, 10.633, 0x5, 18979, 17.732),
+            // AIDA64 stress test starts on power bank (EC falsely reports 0x5 Charging + positive mW while Wh drops!)
+            (88.730, true, 19.377, 51.763, 0x5, 14319, 17.744),
+            (91.017, true, 29.456, 44.905, 0x5, 17511, 17.720),
+            (93.250, true, 29.619, 44.810, 0x5, 19835, 17.685),
+            (98.831, true, 29.003, 44.926, 0x5, 26335, 17.602),  // +5.6 s stall
+            (101.066, true, 29.185, 44.935, 0x5, 27740, 17.578),
+            (106.102, true, 29.243, 44.901, 0x5, 30495, 17.495), // +5.04 s stall
+            (108.362, true, 30.001, 44.896, 0x5, 30944, 17.483),
+            (110.950, true, 29.308, 44.892, 0x5, 32298, 17.447),
+            (115.229, true, 9.265, 54.835, 0x5, 30632, 17.412),
+            (118.128, true, 8.355, 54.856, 0x5, 27081, 17.400),
+            (131.969, true, 8.486, 55.002, 0x5, 21092, 17.329),  // +13.8 s stall
+            (136.055, true, 8.315, 54.893, 0x5, 20089, 17.305),
+            (146.285, true, 8.383, 54.395, 0x5, 18547, 17.245),  // +10.2 s stall
+            (150.091, true, 8.493, 53.813, 0x5, 18150, 17.222),
+            (153.221, true, 8.308, 54.105, 0x5, 17663, 17.210),
+            (162.597, true, 8.339, 53.136, 0x5, 16122, 17.162),  // +9.4 s stall
+            (176.906, true, 8.330, 52.076, 0x5, 14734, 17.091),  // +14.3 s stall
+            (179.923, true, 8.209, 51.966, 0x5, 14640, 17.079),
+            (184.495, true, 8.258, 50.551, 0x5, 14312, 17.055),
+            (187.945, true, 8.230, 51.262, 0x5, 14062, 17.043),
+            (195.002, true, 8.172, 51.014, 0x5, 13741, 17.020),  // +7.1 s stall
+            (198.796, true, 8.273, 51.226, 0x5, 13519, 17.008),
+            // Stress test stopped -> real charging resumes (+12 mWh upward step at 228.2s)
+            (225.338, true, 8.332, 17.757, 0x5, 2427, 16.889),
+            (228.203, true, 5.970, 8.818, 0x5, 4472, 16.901),
+            (230.752, true, 5.800, 6.415, 0x5, 9368, 16.925),
+            (234.127, true, 5.491, 6.203, 0x5, 14555, 16.960),
+        ];
+
+        var cfg = new AppConfig { BaseSystemOffset = 10.0, PdLimitWatts = 100.0, RefreshIntervalSeconds = 2.0, SmoothingWindowSeconds = 6.0 };
+        double? calibratedOffset = null;
+        var alertTriggered = false;
+
+        foreach (var row in trace)
+        {
+            var (chargeW, dischargeW) = WindowsBatteryReader.ResolveChargeDischargeRates(row.Flags, row.RateMw, row.Ac);
+            var snap = new HardwareSnapshot
+            {
+                Timestamp = DateTimeOffset.UnixEpoch.AddSeconds(row.Sec),
+                IsAcOnline = row.Ac,
+                CpuPowerWatts = row.Cpu,
+                GpuPowerWatts = row.Gpu,
+                BatteryChargeRateWatts = chargeW,
+                BatteryDischargeRateWatts = dischargeW,
+                BatteryRemainingEnergyWh = row.Wh,
+                BatteryFullChargedEnergyWh = 29.206,
+                BatteryDirectionHint = (row.Flags & 0x4) != 0 ? BatteryFlowState.Charging : BatteryFlowState.Discharging
+            };
+
+            var status = _calculator.Compute(snap, cfg);
+
+            if (!row.Ac)
+            {
+                Assert.Equal(0.0, status.PdInputWatts);
+                Assert.False(status.IsDischargeAlertActive);
+                if (status.ImpliedOffsetOnBatteryWatts is { } implied) calibratedOffset = implied;
+            }
+            else if (row.Sec <= 86.4)
+            {
+                Assert.False(status.IsBatterySignCorrected);
+                Assert.Equal(BatteryFlowState.Charging, status.BatteryState);
+                Assert.False(status.IsDischargeAlertActive);
+            }
+            else if (row.Sec is >= 98.8 and <= 199.0)
+            {
+                Assert.True(status.IsBatterySignCorrected, $"Sign flip lost at t={row.Sec:0.0}s: net={status.NetBatteryWatts}, pd={status.PdInputWatts}");
+                Assert.Equal(BatteryFlowState.Discharging, status.BatteryState);
+                Assert.InRange(status.PdInputWatts!.Value, 42.0, 60.0);
+                if (row.Sec >= 115.0)
+                {
+                    Assert.True(status.IsDischargeAlertActive, $"Alert lost at t={row.Sec:0.0}s (dur={status.SustainedHybridDischargeDuration.TotalSeconds:0.0}s)");
+                    alertTriggered = true;
+                }
+            }
+            else if (row.Sec >= 228.0)
+            {
+                Assert.False(status.IsBatterySignCorrected, $"Correction stuck after recovery at t={row.Sec:0.0}s");
+                Assert.Equal(BatteryFlowState.Charging, status.BatteryState);
+                Assert.False(status.IsDischargeAlertActive);
+            }
+        }
+
+        Assert.NotNull(calibratedOffset);
+        Assert.InRange(calibratedOffset!.Value, 7.0, 9.0);
+        Assert.True(alertTriggered);
+    }
 }

@@ -10,6 +10,7 @@ namespace WattPulse.Services;
 internal sealed class BatteryTrend
 {
     private const double MinStepWh = 0.0005;
+    private const double LargeSingleStepContradictionWh = 0.150;
     private const double MaxWindowSeconds = 90.0;
     private const double FlickerCycleWindowSeconds = 12.0;
     private const int MaxSamples = 128;
@@ -25,7 +26,7 @@ internal sealed class BatteryTrend
     private readonly List<Reading> _samples = new(64);
     private int? _reportedSign;
     private int _lastNonZeroReportedSign;
-    private BatteryFlowState _lastDirectionHint;
+    private BatteryFlowState _lastKnownDirectionHint;
     private int _trendSign;
     private Reading? _previous;
     private DateTimeOffset _lastChange;
@@ -45,7 +46,7 @@ internal sealed class BatteryTrend
         _previous = null;
         _reportedSign = null;
         _lastNonZeroReportedSign = 0;
-        _lastDirectionHint = BatteryFlowState.Unknown;
+        _lastKnownDirectionHint = BatteryFlowState.Unknown;
         _trendSign = 0;
         _lastChange = default;
         _lastStepIntervalSeconds = 0;
@@ -70,17 +71,25 @@ internal sealed class BatteryTrend
             raw = null;
         }
 
-        // Clear immediately when controller direction flags reverse (e.g. Discharging -> Charging),
-        // even if the EC omits numeric rate and remaining Wh updates with a delay.
-        if (hint is BatteryFlowState.Charging or BatteryFlowState.Discharging &&
-            _lastDirectionHint != hint &&
-            (_lastDirectionHint is BatteryFlowState.Charging or BatteryFlowState.Discharging ||
-             (hint == BatteryFlowState.Charging && _trendSign < 0) ||
-             (hint == BatteryFlowState.Discharging && _trendSign > 0)))
+        // Clear immediately when controller direction flags genuinely reverse (Discharging <-> Charging),
+        // without wiping energy history when the same flag merely drops to Unknown for a tick.
+        if (hint is BatteryFlowState.Charging or BatteryFlowState.Discharging)
         {
-            Clear();
+            bool reversedFromOppositeHint =
+                (_lastKnownDirectionHint == BatteryFlowState.Discharging && hint == BatteryFlowState.Charging) ||
+                (_lastKnownDirectionHint == BatteryFlowState.Charging && hint == BatteryFlowState.Discharging);
+            bool firstHintOpposesTrend =
+                _lastKnownDirectionHint == BatteryFlowState.Unknown &&
+                ((hint == BatteryFlowState.Charging && _trendSign < 0) ||
+                 (hint == BatteryFlowState.Discharging && _trendSign > 0));
+
+            if (reversedFromOppositeHint || firstHintOpposesTrend)
+            {
+                Clear();
+            }
+
+            _lastKnownDirectionHint = hint;
         }
-        _lastDirectionHint = hint;
 
         // Quantize reported sign using deadband so +/-0.1 W noise around 0 W stays in regime 0.
         int? sign = raw is null
@@ -100,7 +109,10 @@ internal sealed class BatteryTrend
             if (oppositeNonZero)
             {
                 Clear();
-                _lastDirectionHint = hint;
+                if (hint is BatteryFlowState.Charging or BatteryFlowState.Discharging)
+                {
+                    _lastKnownDirectionHint = hint;
+                }
             }
             else if (sign == 0 &&
                      (_reportedSign is -1 or 1 || (_reportedSign is null && _lastNonZeroReportedSign != 0)))
@@ -161,12 +173,16 @@ internal sealed class BatteryTrend
             return (raw, corrected, false);
 
         var trend = est.Watts;
+        bool multiStepEvidence = est.Steps >= 2;
         bool strongPhysicalEvidence = est.DurationSeconds >= 18 &&
                                       est.Steps >= 3 &&
                                       Math.Abs(est.DeltaWh) >= 0.020;
 
         if (raw is null || Math.Abs(raw.Value) <= deadband)
         {
+            if (!multiStepEvidence)
+                return (raw, corrected, false);
+
             if (raw is null)
             {
                 bool contradictsHint = (hint == BatteryFlowState.Charging && trend < 0) ||
@@ -215,6 +231,11 @@ internal sealed class BatteryTrend
 
         if (!unplugged && Math.Sign(trend) != Math.Sign(raw.Value))
         {
+            // Allow either multi-step trend or a single huge coarse step (>= 150 mWh, e.g. ~1% drop)
+            // directly contradicting an active >= 5 W claim to flip the EC sign promptly.
+            if (!multiStepEvidence && (Math.Abs(est.DeltaWh) < LargeSingleStepContradictionWh || Math.Abs(raw.Value) < 5.0))
+                return (raw, corrected, false);
+
             return underReported
                 ? (trend, true, true)
                 : (-raw, true, false);
@@ -422,8 +443,15 @@ internal sealed class BatteryTrend
         }
 
         // Age out stale evidence proportional to observed step cadence (6 s for fast ECs, up to 45 s for coarse 24 mWh ECs).
+        // Also allow a single large coarse step (>= 150 mWh, e.g. ~1% EC update) within 30 s to flag a sign contradiction.
         var staleAfter = Math.Clamp(2.2 * seconds / Math.Max(1, steps), 6.0, 45.0);
-        if (steps < 2 || _lastChange == default || (now - _lastChange).TotalSeconds > staleAfter)
+        bool singleLargeCoarseStep = steps == 1 &&
+                                     Math.Abs(deltaWh) >= LargeSingleStepContradictionWh &&
+                                     _lastChange != default &&
+                                     (now - _lastChange).TotalSeconds <= 30.0;
+
+        if (!singleLargeCoarseStep &&
+            (steps < 2 || _lastChange == default || (now - _lastChange).TotalSeconds > staleAfter))
         {
             if (_lastChange != default && (now - _lastChange).TotalSeconds > staleAfter)
             {
@@ -436,7 +464,7 @@ internal sealed class BatteryTrend
         double variance = sumTT - sumT * sumT / count;
         if (variance <= 0) return null;
         var watts = (sumTWh - sumT * sumWh / count) * 3600.0 / variance;
-        if (Math.Abs(watts) > 350 || (seconds < 12 && Math.Abs(deltaWh) < 0.020))
+        if ((!singleLargeCoarseStep && Math.Abs(watts) > 350) || (seconds < 12 && Math.Abs(deltaWh) < 0.020))
             return null;
 
         double? reportedAvgWatts = reportedDuration >= seconds * 0.70
