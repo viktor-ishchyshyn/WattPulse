@@ -31,6 +31,7 @@ public partial class OverlayWindow : Window
     private HwndSource? _hwndSource;
     private IntPtr _hwnd;
     private AppConfig _config;
+    private AppConfig? _previewConfig;
     private HotkeyBinding _hotkeyBinding;
     private PowerStatus? _lastStatus;
 
@@ -148,20 +149,34 @@ public partial class OverlayWindow : Window
         return true;
     }
 
+    private AppConfig EffectiveVisualConfig => _previewConfig ?? _config;
+
+    public void ApplyVisualPreview(AppConfig? preview)
+    {
+        _previewConfig = preview?.Normalize();
+        ApplyVisualAppearance();
+    }
+
     public void ApplyConfig(AppConfig config)
     {
         _config = config.Normalize();
+        ApplyVisualAppearance();
+    }
 
-        var alpha = (byte)Math.Round(_config.OverlayOpacity * 255.0);
+    private void ApplyVisualAppearance()
+    {
+        var visual = EffectiveVisualConfig;
+
+        var alpha = (byte)Math.Round(visual.OverlayOpacity * 255.0);
         var bgBrush = new SolidColorBrush(Color.FromArgb(alpha, 0x0C, 0x13, 0x22));
         bgBrush.Freeze();
         CardBorder.Background = bgBrush;
 
-        var scale = _config.GetScaleFactor();
+        var scale = visual.GetScaleFactor();
         OverlayScaleTransform.ScaleX = scale;
         OverlayScaleTransform.ScaleY = scale;
 
-        BreakdownText.Visibility = _config.ShowComponentBreakdown ? Visibility.Visible : Visibility.Collapsed;
+        BreakdownText.Visibility = visual.ShowComponentBreakdown ? Visibility.Visible : Visibility.Collapsed;
         ApplyLocalizedLabels();
 
         if (_lastStatus is not null)
@@ -196,9 +211,10 @@ public partial class OverlayWindow : Window
             ? LocalizationService.T("HudBatteryOnly") : PowerDisplay.Input(status);
         PdValueText.Foreground = !status.PdInputWatts.HasValue || status.IsAcOnline != true
             ? PdOfflineBrush : status.IsNearPdLimit ? PdNearLimitBrush : PdNormalBrush;
+        var showBreakdown = EffectiveVisualConfig.ShowComponentBreakdown;
         SystemValueText.Text = PowerDisplay.SystemDraw(status);
-        BreakdownText.Visibility = _config.ShowComponentBreakdown ? Visibility.Visible : Visibility.Collapsed;
-        if (_config.ShowComponentBreakdown)
+        BreakdownText.Visibility = showBreakdown ? Visibility.Visible : Visibility.Collapsed;
+        if (showBreakdown)
         {
             var source = status.IsUsingBatteryMeasurementForSystem
                 ? LocalizationService.T("HudBreakdownBatterySource")

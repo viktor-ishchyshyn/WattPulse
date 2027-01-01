@@ -90,7 +90,14 @@ public sealed class StartupService
             string.Equals(Path.GetDirectoryName(command), Path.GetDirectoryName(_exe), StringComparison.OrdinalIgnoreCase);
     }
 
-    private bool IsActive(string? xml) => xml != null && Owns(xml) &&
+    private static string? ExtractCommand(string? xml)
+    {
+        if (xml is null) return null;
+        return XDocument.Parse(xml).Descendants().SingleOrDefault(e => e.Name.LocalName == "Command")?.Value.Trim('"');
+    }
+
+    private bool IsActive(string? xml, bool allowVersionChange = false) =>
+        xml != null && Owns(xml, allowVersionChange) &&
         !XDocument.Parse(xml).Descendants().Any(e => e.Name.LocalName == "Enabled" && e.Value == "false");
 
     public bool? Refresh()
@@ -100,7 +107,43 @@ public sealed class StartupService
             try
             {
                 var scheduler = _connect();
-                _cached = IsActive(scheduler.Read(TaskName)) || IsActive(scheduler.Read(LegacyTask)) ? 1 : 0;
+                var current = scheduler.Read(TaskName);
+                var legacy = scheduler.Read(LegacyTask);
+                var currentActive = IsActive(current, allowVersionChange: true);
+                var legacyActive = IsActive(legacy, allowVersionChange: true);
+
+                // If an older portable binary in this folder was replaced (deleted), re-point the
+                // active folder or legacy v1.1 task to the current portable executable automatically.
+                if (currentActive && !Owns(current, allowVersionChange: false) &&
+                    ExtractCommand(current) is { } oldExe && !File.Exists(oldExe))
+                {
+                    currentActive = TryMigratePortableTask(scheduler, deleteLegacy: false);
+                }
+
+                if (legacyActive && !Owns(legacy, allowVersionChange: false) &&
+                    ExtractCommand(legacy) is { } oldLegacyExe && !File.Exists(oldLegacyExe))
+                {
+                    if (currentActive)
+                    {
+                        try { scheduler.Delete(LegacyTask); }
+                        catch (Exception ex) { AppLog.Warn("Unable to clean up legacy portable startup task.", ex); }
+                        legacyActive = false;
+                    }
+                    else if (current is null)
+                    {
+                        var migrated = TryMigratePortableTask(scheduler, deleteLegacy: true);
+                        currentActive = migrated;
+                        legacyActive = false;
+                    }
+                    else
+                    {
+                        // Destination task already exists (intentionally disabled or owned by another app):
+                        // do not overwrite it, and do not report the deleted legacy binary as active.
+                        legacyActive = false;
+                    }
+                }
+
+                _cached = currentActive || legacyActive ? 1 : 0;
             }
             catch (Exception ex)
             {
@@ -108,6 +151,36 @@ public sealed class StartupService
                 AppLog.Warn("Unable to query startup task.", ex);
             }
             return CachedEnabled;
+        }
+    }
+
+    private bool TryMigratePortableTask(IStartupTasks scheduler, bool deleteLegacy)
+    {
+        if (!File.Exists(_exe))
+        {
+            return false;
+        }
+
+        try
+        {
+            scheduler.Register(TaskName, BuildTaskXml(_exe, Path.GetDirectoryName(_exe)!, _user), _user);
+            if (!IsActive(scheduler.Read(TaskName)))
+            {
+                return false;
+            }
+
+            if (deleteLegacy)
+            {
+                try { scheduler.Delete(LegacyTask); }
+                catch (Exception ex) { AppLog.Warn("Unable to delete migrated legacy startup task.", ex); }
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("Unable to migrate portable startup task.", ex);
+            return false;
         }
     }
 
@@ -129,9 +202,9 @@ public sealed class StartupService
                     if (!IsActive(scheduler.Read(TaskName)))
                         throw new InvalidOperationException("Cannot verify startup task.");
                 }
-                else if (Owns(current)) scheduler.Delete(TaskName);
+                else if (Owns(current, allowVersionChange: true)) scheduler.Delete(TaskName);
 
-                if (Owns(legacy, allowVersionChange: enable)) scheduler.Delete(LegacyTask);
+                if (Owns(legacy, allowVersionChange: true)) scheduler.Delete(LegacyTask);
                 _cached = enable ? 1 : 0;
                 return (true, null);
             }

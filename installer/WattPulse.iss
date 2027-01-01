@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.2.0"
+  #define AppVersion "1.2.1"
 #endif
 
 #ifndef PublishDir
@@ -73,9 +73,21 @@ Filename: "{app}\WattPulse.exe"; Parameters: "--disable-autostart"; Flags: runhi
 [Code]
 procedure StopRunningWattPulse;
 var
+  TargetExe: String;
+  EscapedExe: String;
+  Command: String;
   ResultCode: Integer;
 begin
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM WattPulse.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Stop only an instance running from this installation directory so unrelated portable copies are left alone.
+  TargetExe := ExpandConstant('{app}\WattPulse.exe');
+  EscapedExe := TargetExe;
+  StringChangeEx(EscapedExe, '''', '''''', True);
+  Command := '-NoProfile -NonInteractive -WindowStyle Hidden -Command "' +
+    '$target = ''' + EscapedExe + '''; ' +
+    'Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ' +
+    'Where-Object { $_.Name -eq ''WattPulse.exe'' -and $_.ExecutablePath -and $_.ExecutablePath.Equals($target, [System.StringComparison]::OrdinalIgnoreCase) } | ' +
+    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"';
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Command, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

@@ -1,4 +1,5 @@
 using System.Security.Principal;
+using System.Text.RegularExpressions;
 using LibreHardwareMonitor.Hardware;
 using LibreHardwareMonitor.PawnIo;
 using WattPulse.Models;
@@ -125,14 +126,35 @@ public sealed class HardwareMonitorService : IDisposable
         }
     }
 
-    private static bool IsDiscreteGpu(IHardware device)
+    private static readonly Regex IntelDiscreteArcRegex = new(
+        @"\bArc(?:\(TM\)|™)?(?:\s+Pro)?\s+[AB]\d{2,3}M?\b|\bIris(?:\(R\)|\(TM\)|®|™)?\s+Xe\s+MAX\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex AmdIntegratedRegex = new(
+        @"\bRadeon(?:\(TM\))?\s+(?:Graphics|Vega\s+\d+\b|\d{3}M\b|80[56]0S\b|R[2-7]\s+Graphics\b)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static bool IsDiscreteGpu(IHardware device) => IsDiscreteGpu(device.HardwareType, device.Name);
+
+    internal static bool IsDiscreteGpu(HardwareType hardwareType, string? name)
     {
-        // Intel's integrated graphics and AMD APU graphics share package power with the CPU.
-        if (device.HardwareType == HardwareType.GpuNvidia) return true;
-        if (device.HardwareType != HardwareType.GpuAmd) return false;
-        return !device.Name.Contains("Radeon(TM) Graphics", StringComparison.OrdinalIgnoreCase)
-            && !device.Name.Contains("Radeon Graphics", StringComparison.OrdinalIgnoreCase)
-            && !device.Name.Contains("Vega 8 Graphics", StringComparison.OrdinalIgnoreCase);
+        // Intel/AMD integrated APU graphics share package power with the CPU package sensor.
+        if (hardwareType == HardwareType.GpuNvidia) return true;
+        var gpuName = name ?? string.Empty;
+        if (hardwareType == HardwareType.GpuIntel)
+            return IntelDiscreteArcRegex.IsMatch(gpuName);
+        if (hardwareType != HardwareType.GpuAmd) return false;
+        if (gpuName.Contains("RX ", StringComparison.OrdinalIgnoreCase) ||
+            gpuName.Contains("Radeon Pro", StringComparison.OrdinalIgnoreCase) ||
+            gpuName.Contains("FirePro", StringComparison.OrdinalIgnoreCase) ||
+            gpuName.Contains("Instinct", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        return !AmdIntegratedRegex.IsMatch(gpuName)
+            && !gpuName.Contains("Radeon(TM) Graphics", StringComparison.OrdinalIgnoreCase)
+            && !gpuName.Contains("Radeon Graphics", StringComparison.OrdinalIgnoreCase)
+            && !gpuName.Contains("Vega 8 Graphics", StringComparison.OrdinalIgnoreCase);
     }
 
     private static (double? Watts, string? Source) ReadPackages(IEnumerable<IHardware> hardware, bool cpu)

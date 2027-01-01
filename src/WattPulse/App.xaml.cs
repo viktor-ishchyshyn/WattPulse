@@ -330,26 +330,12 @@ public partial class App : Application
 
     private void UpdateQuickPdLimit(double pdLimit)
     {
-        if (_configService is null)
-        {
-            return;
-        }
-
-        var cfg = _configService.Current.Normalize();
-        cfg.PdLimitWatts = pdLimit;
-        _configService.Save(cfg);
+        _configService?.Update(cfg => cfg with { PdLimitWatts = pdLimit });
     }
 
     private void UpdateQuickLanguage(string lang)
     {
-        if (_configService is null)
-        {
-            return;
-        }
-
-        var cfg = _configService.Current.Normalize();
-        cfg.Language = lang;
-        _configService.Save(cfg);
+        _configService?.Update(cfg => cfg with { Language = lang });
     }
 
     private void OnConfigChanged(object? sender, AppConfig updatedConfig)
@@ -372,8 +358,9 @@ public partial class App : Application
                         _trayIcon?.ShowNotification(LocalizationService.T("HotkeyConflictBalloonTitle"),
                             string.Format(LocalizationService.T("HotkeyConflictBalloonBody"), updatedConfig.ToggleHotkey),
                             warning: true);
-                        updatedConfig = updatedConfig with { ToggleHotkey = _overlayWindow.CurrentHotkey.ConfigString };
-                        _configService?.Save(updatedConfig);
+                        var fallbackHotkey = _overlayWindow.CurrentHotkey.ConfigString;
+                        updatedConfig = _configService?.Update(cfg => cfg with { ToggleHotkey = fallbackHotkey })
+                            ?? updatedConfig with { ToggleHotkey = fallbackHotkey };
                     }
                 }
 
@@ -411,13 +398,14 @@ public partial class App : Application
             return;
         }
 
-        var current = _configService.Current.Normalize();
-        current.OverlayLeft = Math.Round(pos.Left, 1);
-        current.OverlayTop = Math.Round(pos.Top, 1);
         var pixel = _overlayWindow?.PixelPosition;
-        current.OverlayPixelLeft = pixel?.X;
-        current.OverlayPixelTop = pixel?.Y;
-        _configService.Save(current);
+        _configService.Update(current => current with
+        {
+            OverlayLeft = Math.Round(pos.Left, 1),
+            OverlayTop = Math.Round(pos.Top, 1),
+            OverlayPixelLeft = pixel?.X,
+            OverlayPixelTop = pixel?.Y
+        });
     }
 
     private void ToggleOverlayVisibility()
@@ -460,10 +448,13 @@ public partial class App : Application
         }
 
         _overlayWindow.ResetToDefaultPosition();
-        var cfg = _configService.Current.Normalize();
-        cfg.OverlayLeft = cfg.OverlayTop = null;
-        cfg.OverlayPixelLeft = cfg.OverlayPixelTop = null;
-        _configService.Save(cfg);
+        _configService.Update(cfg => cfg with
+        {
+            OverlayLeft = null,
+            OverlayTop = null,
+            OverlayPixelLeft = null,
+            OverlayPixelTop = null
+        });
     }
 
     private bool? StartupState => _changingStartup ? null : _startupService?.CachedEnabled;
@@ -525,7 +516,7 @@ public partial class App : Application
             _lastStatus,
             applyHotkeyCallback: hk => _overlayWindow.ApplyHotkey(hk),
             autostartChanged: _ => { },
-            previewOverlayCallback: preview => _overlayWindow.ApplyConfig(preview));
+            previewOverlayCallback: preview => _overlayWindow.ApplyVisualPreview(preview));
         _settingsWindow.UpdateAutostartCheckbox(StartupState);
         _settingsWindow.Closed += (_, _) =>
         {

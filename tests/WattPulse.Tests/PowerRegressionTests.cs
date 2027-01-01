@@ -249,4 +249,327 @@ public sealed class PowerRegressionTests
             Assert.DoesNotContain("ліміт", PowerDisplay.AlertMessage(s, "uk"));
         }
     }
+
+    [Theory]
+    [InlineData("flicker")]
+    [InlineData("noise")]
+    [InlineData("underreport")]
+    public void DetectsRealDischargeAcrossFlickerNoiseAndUnderReporting(string scenario)
+    {
+        bool alerted = false;
+        for (int t = 0; t <= 180; t += 2)
+        {
+            double raw = scenario switch
+            {
+                "flicker" => (t / 2) % 2 == 0 ? 0.0 : -5.0,
+                "noise" => (t / 2) % 2 == 0 ? 0.1 : -0.1,
+                _ => -1.0
+            };
+            double wh = 25.0 - t * 5.0 / 3600.0;
+            var s = Read(Sample(t, raw, wh, ac: true, cpu: 35, gpu: 25));
+            if (s.IsDischargeAlertActive) alerted = true;
+            if (t >= 90)
+            {
+                Assert.True(s.IsDischargeAlertActive, $"Expected alert at t={t}s for {scenario}, net={s.NetBatteryWatts}");
+                Assert.InRange(s.NetBatteryWatts!.Value, -5.5, -4.5);
+            }
+        }
+        Assert.True(alerted);
+    }
+
+    [Fact]
+    public void AdaptiveTrendClearsAlertPromptlyAfterLoadDropsFrom25WTo2W()
+    {
+        double wh = 25.0;
+        int? clearedAtAfterDrop = null;
+        for (int t = 0; t <= 90; t += 2)
+        {
+            double drain = t <= 30 ? 25.0 : 2.0;
+            if (t > 0) wh -= drain * 2.0 / 3600.0;
+            var s = Read(Sample(t, null, wh, ac: true, cpu: 35, gpu: 25));
+            if (t == 30) Assert.True(s.IsDischargeAlertActive);
+            if (t > 30 && !s.IsDischargeAlertActive && clearedAtAfterDrop is null)
+            {
+                clearedAtAfterDrop = t - 30;
+            }
+        }
+        Assert.NotNull(clearedAtAfterDrop);
+        Assert.InRange(clearedAtAfterDrop!.Value, 2, 16);
+    }
+
+    [Fact]
+    public void Short10SecondBurstDoesNotTrigger15SecondAlertAfterLoadDrops()
+    {
+        double wh = 25.0;
+        for (int t = 0; t <= 60; t += 2)
+        {
+            double drain = t <= 10 ? 25.0 : 2.0;
+            if (t > 0) wh -= drain * 2.0 / 3600.0;
+            var s = Read(Sample(t, null, wh, ac: true, cpu: 35, gpu: 25));
+            Assert.False(s.IsDischargeAlertActive, $"False alert triggered at t={t}s (net={s.NetBatteryWatts})");
+        }
+    }
+
+    [Fact]
+    public void ControllerDirectionHintSwitchingToChargingImmediatelyClearsInferredDischarge()
+    {
+        double wh = 25.0;
+        for (int t = 0; t <= 30; t += 2)
+        {
+            bool charging = t >= 22;
+            if (!charging && t > 0) wh -= 21.6 * 2.0 / 3600.0;
+            if (t >= 28) wh += 10.0 * 2.0 / 3600.0;
+            var snap = Sample(t, 0, wh, ac: true, cpu: 30, gpu: 25) with
+            {
+                BatteryDirectionHint = charging ? BatteryFlowState.Charging : BatteryFlowState.Discharging
+            };
+            var s = Read(snap);
+            if (t == 20)
+            {
+                Assert.True(s.NetBatteryWatts < -18);
+                Assert.Equal(BatteryFlowState.Discharging, s.BatteryState);
+            }
+            if (charging)
+            {
+                Assert.False(s.IsDischargeAlertActive, $"Alert active while charging at t={t}s");
+                Assert.NotEqual(BatteryFlowState.Discharging, s.BatteryState);
+                Assert.False(s.NetBatteryWatts < 0, $"Negative battery rate while charging at t={t}s: {s.NetBatteryWatts}");
+            }
+        }
+    }
+
+    [Fact]
+    public void Coarse24mWhCapacityStepsDetectSlow4WDischarge()
+    {
+        for (int t = 0; t <= 180; t += 2)
+        {
+            double wh = 25.0 - Math.Floor(4.0 * t / 3600.0 / 0.024) * 0.024;
+            var s = Read(Sample(t, 0, wh));
+            if (t >= 120)
+            {
+                Assert.True(s.IsBatteryRateEstimated);
+                Assert.InRange(-s.NetBatteryWatts!.Value, 3.1, 5.0);
+                Assert.True(s.IsDischargeAlertActive);
+            }
+        }
+    }
+
+    [Fact]
+    public void ZeroAndMinusFiveFlickerWithDischargingFlagStillDetectsSustainedDrain()
+    {
+        for (int t = 0; t <= 120; t += 2)
+        {
+            var snap = Sample(t, t % 4 == 0 ? 0 : -5, 25 - t * 5 / 3600.0, ac: true, cpu: 55, gpu: 5) with
+            {
+                BatteryDirectionHint = BatteryFlowState.Discharging
+            };
+            var s = Read(snap);
+            if (t < 90) continue;
+            Assert.True(s.IsDischargeAlertActive);
+            Assert.InRange(s.PdInputWatts!.Value, 64.5, 65.5);
+        }
+    }
+
+    [Theory]
+    [InlineData(30, 4)]
+    [InlineData(-25, -2)]
+    public void SameDirectionLoadStepKeepsInputConstant(int before, int after)
+    {
+        for (int t = 0; t <= 90; t += 2)
+        {
+            int net = t <= 60 ? before : after;
+            double wh = 20 + (Math.Min(t, 60) * before + Math.Max(t - 60, 0) * after) / 3600.0;
+            double system = 65 - net;
+            var snap = Sample(t, net, wh, ac: true, cpu: system - 15, gpu: 5) with
+            {
+                BatteryDirectionHint = net > 0 ? BatteryFlowState.Charging : BatteryFlowState.Discharging
+            };
+            var s = Read(snap);
+            Assert.True(s.PdInputWatts is >= 64.5 and <= 65.5,
+                $"t={t}s, expected 65 W, got {s.PdInputWatts} W, raw net={net}, resolved={s.NetBatteryWatts}");
+        }
+    }
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(6)]
+    [InlineData(10)]
+    [InlineData(12)]
+    public void VaryingDynamicLoadCyclesKeepPdInputUnbiased(int cycleSeconds)
+    {
+        double wh = 20.0;
+        var lastTwoMinInputs = new List<double>();
+        for (int t = 0; t <= 240; t += 2)
+        {
+            int net = (t / cycleSeconds) % 2 == 0 ? 30 : 4;
+            if (t > 0) wh += net * 2.0 / 3600.0;
+            double system = 65 - net;
+            var snap = Sample(t, net, wh, ac: true, cpu: system - 15, gpu: 5) with
+            {
+                BatteryDirectionHint = BatteryFlowState.Charging
+            };
+            var s = Read(snap);
+            Assert.True(s.PdInputWatts is >= 64.5 and <= 65.5,
+                $"cycle={cycleSeconds}s, t={t}s: expected 65 W, got {s.PdInputWatts} W (net={s.NetBatteryWatts})");
+            if (t >= 120) lastTwoMinInputs.Add(s.PdInputWatts!.Value);
+        }
+
+        Assert.InRange(lastTwoMinInputs.Average(), 64.8, 65.2);
+    }
+
+    [Fact]
+    public void UnpluggedDirectDrawRemainsAccurateImmediatelyAfterLoadFalls()
+    {
+        for (int t = 0; t <= 90; t += 2)
+        {
+            int draw = t <= 60 ? 60 : 15;
+            double wh = 25 - (Math.Min(t, 60) * 60 + Math.Max(t - 60, 0) * 15) / 3600.0;
+            var snap = Sample(t, -draw, wh, ac: false, cpu: draw - 15, gpu: 5) with
+            {
+                BatteryDirectionHint = BatteryFlowState.Discharging
+            };
+            var s = Read(snap);
+            Assert.Equal((double)draw, s.SystemPowerWatts);
+        }
+    }
+
+    [Fact]
+    public void SixSecondBurstsDoNotMeetFifteenConsecutiveSecondsOfDrain()
+    {
+        double wh = 25.0;
+        for (int t = 0; t <= 240; t += 2)
+        {
+            int net = (t / 6) % 2 == 0 ? -10 : -2;
+            if (t > 0) wh += net * 2.0 / 3600.0;
+            double system = 65 - net;
+            var snap = Sample(t, net, wh, ac: true, cpu: system - 15, gpu: 5) with
+            {
+                BatteryDirectionHint = BatteryFlowState.Discharging
+            };
+            var s = Read(snap);
+            Assert.False(s.IsDischargeAlertActive, $"Unexpected alert at {t}s, net={s.NetBatteryWatts}");
+        }
+    }
+
+    [Fact]
+    public void FinalCapacityStepAtStopDoesNotStartANewAlert()
+    {
+        for (int t = 0; t <= 60; t += 2)
+        {
+            int net = t <= 14 ? -6 : 0;
+            double wh = 25 - 0.012 * Math.Floor(Math.Min(t, 14.5) * 6 / 43.2);
+            double system = 65 - net;
+            var snap = Sample(t, net, wh, ac: true, cpu: system - 15, gpu: 5) with
+            {
+                BatteryDirectionHint = net < 0 ? BatteryFlowState.Discharging : BatteryFlowState.Unknown
+            };
+            var s = Read(snap);
+            Assert.False(s.IsDischargeAlertActive, $"Unexpected alert at {t}s, net={s.NetBatteryWatts}");
+        }
+    }
+
+    [Fact]
+    public void SignedRateWithoutFlagsDoesNotInvertAfterIntermediateZero()
+    {
+        for (int t = 0; t <= 40; t += 2)
+        {
+            int net = t <= 14 ? -10 : t == 16 ? 0 : 6;
+            double wh = 25 - 0.012 * Math.Floor(Math.Min(t, 14) * 10 / 43.2)
+                           + 0.012 * Math.Floor(Math.Max(t - 16, 0) * 6 / 43.2);
+            double system = 65 - net;
+            var s = Read(Sample(t, net, wh, ac: true, cpu: system - 15, gpu: 5));
+            if (t > 16) Assert.NotEqual(BatteryFlowState.Discharging, s.BatteryState);
+        }
+    }
+
+    [Fact]
+    public void WrongSignAndUnderreportedMagnitudeDoNotHideSustainedFiveWattDrain()
+    {
+        bool alerted = false;
+        for (int t = 0; t <= 180; t += 2)
+        {
+            var snap = Sample(t, 1, 25 - 5 * t / 3600.0, ac: true, cpu: 55, gpu: 5) with
+            {
+                BatteryDirectionHint = BatteryFlowState.Charging
+            };
+            var s = Read(snap);
+            alerted |= s.IsDischargeAlertActive;
+        }
+        Assert.True(alerted, "No alert for 180 s of 5 W discharge");
+    }
+
+    [Theory]
+    [InlineData(-2)]
+    [InlineData(0)]
+    public void FourSecondBurstsBetweenTenWattsAndRestNeverTriggerFalseAlertOrPdBias(int restingWatts)
+    {
+        double energyUsedWs = 0;
+        for (int t = 0; t <= 120; t += 2)
+        {
+            int net = (t / 4) % 2 == 0 ? -10 : restingWatts;
+            double wh = 25 - Math.Round(energyUsedWs / 3.6) / 1000.0;
+            double system = 65 - net;
+            var snap = Sample(t, net, wh, ac: true, cpu: system - 15, gpu: 5) with
+            {
+                BatteryDirectionHint = net < 0 ? BatteryFlowState.Discharging : BatteryFlowState.Unknown
+            };
+            var s = Read(snap);
+            Assert.False(s.IsDischargeAlertActive, $"False alert at t={t}s (net={s.NetBatteryWatts})");
+            Assert.InRange(s.PdInputWatts!.Value, 64.5, 65.5);
+            energyUsedWs -= net * 2;
+        }
+    }
+
+    [Theory]
+    [InlineData(-1, 1)]
+    [InlineData(-2, 1)]
+    [InlineData(-2, 12)]
+    [InlineData(-2, 24)]
+    [InlineData(2, 1)]
+    [InlineData(2, 12)]
+    [InlineData(2, 24)]
+    public void QuantizedUnderReportingAtTwoToOneBoundaryStillAlerts(int reported, int stepMWh)
+    {
+        var hint = reported > 0 ? BatteryFlowState.Charging : BatteryFlowState.Discharging;
+        bool alerted = false;
+        for (int t = 0; t <= 600; t += 2)
+        {
+            double steps = Math.Floor(t * 4.0 / (stepMWh * 3.6) + 0.5);
+            var snap = Sample(t, reported, 25 - steps * stepMWh / 1000.0, ac: true, cpu: 54, gpu: 5) with
+            {
+                BatteryDirectionHint = hint
+            };
+            var s = Read(snap);
+            if (s.IsDischargeAlertActive)
+            {
+                alerted = true;
+                break;
+            }
+        }
+        Assert.True(alerted, $"No alert in 600 s for reported={reported} W, step={stepMWh} mWh");
+    }
+
+    [Theory]
+    [InlineData(12)]
+    [InlineData(16)]
+    public void InvertedUnderReportedReadingSurvivesPeriodicMissingRateSamples(int gapEverySeconds)
+    {
+        bool alerted = false;
+        for (int t = 0; t <= 240; t += 2)
+        {
+            double? raw = t % gapEverySeconds == 0 ? null : 1.0;
+            double wh = 25 - Math.Round(5 * t / 3.6) / 1000.0;
+            var snap = Sample(t, raw, wh, ac: true, cpu: 55, gpu: 5) with
+            {
+                BatteryDirectionHint = BatteryFlowState.Charging
+            };
+            var s = Read(snap);
+            if (s.IsDischargeAlertActive)
+            {
+                alerted = true;
+                break;
+            }
+        }
+        Assert.True(alerted, $"No alert with missing rate every {gapEverySeconds} s");
+    }
 }

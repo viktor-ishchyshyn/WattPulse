@@ -105,4 +105,29 @@ public sealed class HardwareTelemetryTests
         var broken = DispatchProxy.Create<IHardware, BrokenDevice>();
         Assert.False(HardwareMonitorService.TryUpdateRecursive(broken));
     }
+
+    [Theory]
+    [InlineData(HardwareType.GpuNvidia, "NVIDIA GeForce RTX 3050 Laptop GPU", true)]
+    [InlineData(HardwareType.GpuIntel, "Intel(R) UHD Graphics", false)]
+    [InlineData(HardwareType.GpuIntel, "Intel(R) Iris(R) Xe Graphics", false)]
+    [InlineData(HardwareType.GpuIntel, "Intel(R) Arc(TM) Graphics", false)]
+    [InlineData(HardwareType.GpuIntel, "Intel(R) Arc(TM) 140V GPU", false)]
+    [InlineData(HardwareType.GpuIntel, "Intel Arc A770", true)]
+    [InlineData(HardwareType.GpuIntel, "Intel(R) Arc(TM) A770 Graphics", true)]
+    [InlineData(HardwareType.GpuIntel, "Intel(R) Arc(TM) Pro A60", true)]
+    [InlineData(HardwareType.GpuIntel, "Intel(R) Arc(TM) A370M Graphics", true)]
+    [InlineData(HardwareType.GpuIntel, "Intel(R) Arc(TM) B580 Graphics", true)]
+    [InlineData(HardwareType.GpuAmd, "AMD Radeon(TM) Graphics", false)]
+    [InlineData(HardwareType.GpuAmd, "AMD Radeon 780M Graphics", false)]
+    [InlineData(HardwareType.GpuAmd, "AMD Radeon 680M", false)]
+    [InlineData(HardwareType.GpuAmd, "AMD Radeon 890M Graphics", false)]
+    [InlineData(HardwareType.GpuAmd, "AMD Radeon Vega 8 Graphics", false)]
+    [InlineData(HardwareType.GpuAmd, "AMD Radeon RX 6600M", true)]
+    [InlineData(HardwareType.GpuAmd, "AMD Radeon RX 7900 XTX", true)]
+    [InlineData(HardwareType.GpuAmd, "AMD Radeon RX Vega 64", true)]
+    [InlineData(HardwareType.GpuAmd, "AMD Radeon Pro W6800", true)]
+    public void ClassifiesDiscreteAndIntegratedGpusAccurately(HardwareType type, string name, bool expectedDiscrete)
+    {
+        Assert.Equal(expectedDiscrete, HardwareMonitorService.IsDiscreteGpu(type, name));
+    }
 }

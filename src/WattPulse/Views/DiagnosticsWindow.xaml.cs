@@ -17,6 +17,8 @@ public partial class DiagnosticsWindow : Window
     private readonly Func<(HotkeyBinding Binding, bool Registered)> _hotkeyInfoProvider;
     private readonly DispatcherTimer _copiedTimer;
     private IReadOnlyList<SensorDiagnosticEntry> _entries = Array.Empty<SensorDiagnosticEntry>();
+    private bool _isRefreshing;
+    private bool _isClosed;
 
     public DiagnosticsWindow(
         HardwareMonitorService hardwareService,
@@ -35,7 +37,11 @@ public partial class DiagnosticsWindow : Window
             CopyBtn.Content = LocalizationService.T("DiagCopy");
         };
 
-        Closed += (_, _) => _copiedTimer.Stop();
+        Closed += (_, _) =>
+        {
+            _isClosed = true;
+            _copiedTimer.Stop();
+        };
 
         SourceInitialized += (_, _) =>
         {
@@ -44,7 +50,7 @@ public partial class DiagnosticsWindow : Window
         };
 
         ApplyLocalizedStrings();
-        RefreshData();
+        _ = RefreshDataAsync();
     }
 
     public void ApplyLocalizedStrings()
@@ -108,52 +114,80 @@ public partial class DiagnosticsWindow : Window
         return null;
     }
 
-    private void RefreshData()
+    private async Task RefreshDataAsync()
     {
-        _entries = _hardwareService.GetDiagnostics();
-        SensorsGrid.ItemsSource = _entries;
-
-        BadgeAdminValue.Text = _hardwareService.IsAdministrator
-            ? LocalizationService.T("DiagAdminYes")
-            : LocalizationService.T("DiagAdminNo");
-        BadgeAdminValue.Foreground = new SolidColorBrush(_hardwareService.IsAdministrator
-            ? Color.FromRgb(0x4A, 0xDE, 0x80)
-            : Color.FromRgb(0xFB, 0xBF, 0x24));
-
-        BadgePawnValue.Text = _hardwareService.IsPawnIoInstalled
-            ? $"v{_hardwareService.PawnIoVersion}"
-            : LocalizationService.T("DiagPawnIoMissing");
-        BadgePawnValue.Foreground = new SolidColorBrush(_hardwareService.IsPawnIoInstalled
-            ? Color.FromRgb(0x4A, 0xDE, 0x80)
-            : Color.FromRgb(0xF8, 0x71, 0x71));
-
-        var (binding, registered) = _hotkeyInfoProvider();
-        if (!binding.IsEnabled)
+        if (_isRefreshing || _isClosed)
         {
-            BadgeHotkeyValue.Text = LocalizationService.T("TrayDisabled");
-            BadgeHotkeyValue.Foreground = new SolidColorBrush(Color.FromRgb(0x94, 0xA3, 0xB8));
-        }
-        else if (registered)
-        {
-            BadgeHotkeyValue.Text = binding.DisplayText;
-            BadgeHotkeyValue.Foreground = new SolidColorBrush(Color.FromRgb(0x7D, 0xD3, 0xFC));
-        }
-        else
-        {
-            BadgeHotkeyValue.Text = $"{binding.DisplayText} ({LocalizationService.T("DiagHotkeyBusy")})";
-            BadgeHotkeyValue.Foreground = new SolidColorBrush(Color.FromRgb(0xFB, 0xBF, 0x24));
+            return;
         }
 
-        BadgeRamValue.Text = $"{Win32Interop.GetProcessWorkingSetMb():0.0} MB";
+        _isRefreshing = true;
+        RefreshBtn.IsEnabled = false;
+        try
+        {
+            var entries = await Task.Run(_hardwareService.GetDiagnostics);
+            if (_isClosed)
+            {
+                return;
+            }
 
-        PawnIoWarningBox.Visibility = _hardwareService.IsPawnIoInstalled
-            ? Visibility.Collapsed
-            : Visibility.Visible;
+            _entries = entries;
+            SensorsGrid.ItemsSource = _entries;
+
+            BadgeAdminValue.Text = _hardwareService.IsAdministrator
+                ? LocalizationService.T("DiagAdminYes")
+                : LocalizationService.T("DiagAdminNo");
+            BadgeAdminValue.Foreground = new SolidColorBrush(_hardwareService.IsAdministrator
+                ? Color.FromRgb(0x4A, 0xDE, 0x80)
+                : Color.FromRgb(0xFB, 0xBF, 0x24));
+
+            BadgePawnValue.Text = _hardwareService.IsPawnIoInstalled
+                ? $"v{_hardwareService.PawnIoVersion}"
+                : LocalizationService.T("DiagPawnIoMissing");
+            BadgePawnValue.Foreground = new SolidColorBrush(_hardwareService.IsPawnIoInstalled
+                ? Color.FromRgb(0x4A, 0xDE, 0x80)
+                : Color.FromRgb(0xF8, 0x71, 0x71));
+
+            var (binding, registered) = _hotkeyInfoProvider();
+            if (!binding.IsEnabled)
+            {
+                BadgeHotkeyValue.Text = LocalizationService.T("TrayDisabled");
+                BadgeHotkeyValue.Foreground = new SolidColorBrush(Color.FromRgb(0x94, 0xA3, 0xB8));
+            }
+            else if (registered)
+            {
+                BadgeHotkeyValue.Text = binding.DisplayText;
+                BadgeHotkeyValue.Foreground = new SolidColorBrush(Color.FromRgb(0x7D, 0xD3, 0xFC));
+            }
+            else
+            {
+                BadgeHotkeyValue.Text = $"{binding.DisplayText} ({LocalizationService.T("DiagHotkeyBusy")})";
+                BadgeHotkeyValue.Foreground = new SolidColorBrush(Color.FromRgb(0xFB, 0xBF, 0x24));
+            }
+
+            BadgeRamValue.Text = $"{Win32Interop.GetProcessWorkingSetMb():0.0} MB";
+
+            PawnIoWarningBox.Visibility = _hardwareService.IsPawnIoInstalled
+                ? Visibility.Collapsed
+                : Visibility.Visible;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("Diagnostics refresh failed.", ex);
+        }
+        finally
+        {
+            _isRefreshing = false;
+            if (!_isClosed)
+            {
+                RefreshBtn.IsEnabled = true;
+            }
+        }
     }
 
-    private void OnRefreshClick(object sender, RoutedEventArgs e)
+    private async void OnRefreshClick(object sender, RoutedEventArgs e)
     {
-        RefreshData();
+        await RefreshDataAsync();
     }
 
     private void OnCopyReportClick(object sender, RoutedEventArgs e)

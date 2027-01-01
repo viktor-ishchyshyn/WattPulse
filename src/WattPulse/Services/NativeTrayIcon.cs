@@ -54,8 +54,8 @@ public sealed class NativeTrayIcon : IDisposable
 
     public NativeTrayIcon()
     {
-        _normalIcon = LoadPackIconHandle("pack://application:,,,/Assets/wattpulse.ico");
-        _alertIcon = LoadPackIconHandle("pack://application:,,,/Assets/wattpulse_alert.ico");
+        _normalIcon = LoadPackIconHandle("pack://application:,,,/WattPulse;component/Assets/wattpulse.ico");
+        _alertIcon = LoadPackIconHandle("pack://application:,,,/WattPulse;component/Assets/wattpulse_alert.ico");
         _currentTooltip = LocalizationService.T("TrayTooltipDefault");
         _taskbarCreatedMessage = Win32Interop.RegisterWindowMessage("TaskbarCreated");
 

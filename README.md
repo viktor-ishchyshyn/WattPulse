@@ -68,8 +68,8 @@ Local release builds are written to `dist/`. Published builds are available from
 
 | Package | File | Description |
 |---|---|---|
-| **Windows Installer** *(recommended)* | `WattPulse-v1.2.0-win-x64-setup.exe` | Standard Windows 11 setup (`Program Files\WattPulse`), Start Menu / optional Desktop shortcuts, optional no-UAC autostart, clean uninstaller. Stores settings in `%LocalAppData%\WattPulse\config.json`. |
-| **Portable Single-File** | `WattPulse-v1.2.0-win-x64-portable.exe` | Self-contained single `.exe`—no installation and no .NET runtime required. Stores `config.json` right next to the executable. |
+| **Windows Installer** *(recommended)* | `WattPulse-v1.2.1-win-x64-setup.exe` | Standard Windows 11 setup (`Program Files\WattPulse`), Start Menu / optional Desktop shortcuts, optional no-UAC autostart, clean uninstaller. Stores settings in `%LocalAppData%\WattPulse\config.json`. |
+| **Portable Single-File** | `WattPulse-v1.2.1-win-x64-portable.exe` | Self-contained single `.exe`—no installation and no .NET runtime required. Stores `config.json` right next to the executable. |
 
 > **System Requirements:** Windows 10/11 (64-bit, `x64`), Administrator privileges (required for hardware MSR telemetry). No separate `.NET 10` runtime installation is required for the release binaries.
 >
@@ -140,7 +140,7 @@ dotnet build WattPulse.sln -c Release
 dotnet test WattPulse.sln -c Release
 
 # Build both release artifacts (portable EXE + Inno Setup installer + SHA256SUMS.txt) into dist/
-.\scripts\build-release.ps1 -Version 1.2.0
+.\scripts\build-release.ps1 -Version 1.2.1
 ```
 
 ---

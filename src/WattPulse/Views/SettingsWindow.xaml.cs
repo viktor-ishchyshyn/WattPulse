@@ -15,7 +15,7 @@ public partial class SettingsWindow : Window
     private readonly StartupService _startupService;
     private readonly Func<string, bool> _applyHotkeyCallback;
     private readonly Action<bool> _autostartChanged;
-    private readonly Action<AppConfig>? _previewOverlayCallback;
+    private readonly Action<AppConfig?>? _previewOverlayCallback;
     private readonly Func<MessageBoxResult> _confirmUnsavedCallback;
     private readonly DispatcherTimer _savedToastTimer;
 
@@ -23,6 +23,7 @@ public partial class SettingsWindow : Window
     private bool _reset;
     private bool _initializing = true;
     private bool _suppressClosePrompt;
+    private bool _isSavingOnClose;
     private double? _latestImpliedOffset;
     private string _selectedScale = "Normal";
     private string _selectedLanguage = "uk";
@@ -35,7 +36,7 @@ public partial class SettingsWindow : Window
         PowerStatus? latestStatus,
         Func<string, bool> applyHotkeyCallback,
         Action<bool> autostartChanged,
-        Action<AppConfig>? previewOverlayCallback = null,
+        Action<AppConfig?>? previewOverlayCallback = null,
         Func<MessageBoxResult>? confirmUnsavedCallback = null)
     {
         InitializeComponent();
@@ -62,8 +63,8 @@ public partial class SettingsWindow : Window
         Closed += (_, _) =>
         {
             _savedToastTimer.Stop();
-            // Revert any unsaved live visual preview back to persisted config.
-            _previewOverlayCallback?.Invoke(_configService.Current);
+            // Clear any unsaved live visual preview back to persisted config.
+            _previewOverlayCallback?.Invoke(null);
         };
 
         _loaded = _configService.Current;
@@ -163,6 +164,12 @@ public partial class SettingsWindow : Window
             return;
         }
 
+        if (_isSavingOnClose)
+        {
+            e.Cancel = true;
+            return;
+        }
+
         var choice = _confirmUnsavedCallback();
         if (choice == MessageBoxResult.Cancel)
         {
@@ -175,12 +182,27 @@ public partial class SettingsWindow : Window
             return;
         }
 
-        // Yes -> cancel immediate close, run async save, and close only if save succeeds.
+        // Yes -> cancel immediate close, run save, and defer Close() outside OnClosing().
+        // Calling Close() synchronously inside OnClosing throws InvalidOperationException in WPF.
         e.Cancel = true;
-        if (await SaveChangesAsync() && IsLoaded)
+        _isSavingOnClose = true;
+        try
         {
-            _suppressClosePrompt = true;
-            Close();
+            if (await SaveChangesAsync() && IsLoaded)
+            {
+                _suppressClosePrompt = true;
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    if (IsLoaded)
+                    {
+                        Close();
+                    }
+                }, DispatcherPriority.Normal);
+            }
+        }
+        finally
+        {
+            _isSavingOnClose = false;
         }
     }
 
@@ -584,40 +606,46 @@ public partial class SettingsWindow : Window
         }
 
         var previous = _configService.Current;
-        var updated = previous with { };
-        TField Merge<TField>(TField field, TField initial, TField latest) =>
-            _reset || !EqualityComparer<TField>.Default.Equals(field, initial) ? field : latest;
-
-        updated.Language = Merge(_selectedLanguage, _loaded.Language, previous.Language);
-        updated.ToggleHotkey = Merge(_recordedHotkey, _loaded.ToggleHotkey, previous.ToggleHotkey);
-        updated.BaseSystemOffset = Merge(offset, _loaded.BaseSystemOffset, previous.BaseSystemOffset);
-        updated.PdLimitWatts = Merge(pdLimit, _loaded.PdLimitWatts, previous.PdLimitWatts);
-        updated.RefreshIntervalSeconds = Merge(interval, _loaded.RefreshIntervalSeconds, previous.RefreshIntervalSeconds);
-        updated.SmoothingWindowSeconds = Merge(smoothing, _loaded.SmoothingWindowSeconds, previous.SmoothingWindowSeconds);
-        updated.DischargeAlertThresholdWatts = Merge(alertThreshold, _loaded.DischargeAlertThresholdWatts, previous.DischargeAlertThresholdWatts);
-        updated.DischargeAlertDelaySeconds = Merge(alertDelay, _loaded.DischargeAlertDelaySeconds, previous.DischargeAlertDelaySeconds);
-        updated.OverlayOpacity = Merge(Math.Round(OpacitySlider.Value, 2), _loaded.OverlayOpacity, previous.OverlayOpacity);
-        updated.OverlayScale = Merge(_selectedScale, _loaded.OverlayScale, previous.OverlayScale);
-        updated.ShowComponentBreakdown = Merge(BreakdownCheckBox.IsChecked == true, _loaded.ShowComponentBreakdown, previous.ShowComponentBreakdown);
-        updated.SnapToScreenEdges = Merge(SnapEdgesCheckBox.IsChecked == true, _loaded.SnapToScreenEdges, previous.SnapToScreenEdges);
-        updated.NotifyOnDischargeAlert = Merge(NotifyAlertCheckBox.IsChecked == true, _loaded.NotifyOnDischargeAlert, previous.NotifyOnDischargeAlert);
-        updated.StartHidden = Merge(StartHiddenCheckBox.IsChecked == true, _loaded.StartHidden, previous.StartHidden);
-
-        if (!_applyHotkeyCallback(updated.ToggleHotkey))
+        AppConfig MergeInto(AppConfig latest)
         {
-            HotkeyParser.TryParse(updated.ToggleHotkey, out var conflictBinding);
+            var merged = latest with { };
+            TField Merge<TField>(TField field, TField initial, TField current) =>
+                _reset || !EqualityComparer<TField>.Default.Equals(field, initial) ? field : current;
+
+            merged.Language = Merge(_selectedLanguage, _loaded.Language, latest.Language);
+            merged.ToggleHotkey = Merge(_recordedHotkey, _loaded.ToggleHotkey, latest.ToggleHotkey);
+            merged.BaseSystemOffset = Merge(offset, _loaded.BaseSystemOffset, latest.BaseSystemOffset);
+            merged.PdLimitWatts = Merge(pdLimit, _loaded.PdLimitWatts, latest.PdLimitWatts);
+            merged.RefreshIntervalSeconds = Merge(interval, _loaded.RefreshIntervalSeconds, latest.RefreshIntervalSeconds);
+            merged.SmoothingWindowSeconds = Merge(smoothing, _loaded.SmoothingWindowSeconds, latest.SmoothingWindowSeconds);
+            merged.DischargeAlertThresholdWatts = Merge(alertThreshold, _loaded.DischargeAlertThresholdWatts, latest.DischargeAlertThresholdWatts);
+            merged.DischargeAlertDelaySeconds = Merge(alertDelay, _loaded.DischargeAlertDelaySeconds, latest.DischargeAlertDelaySeconds);
+            merged.OverlayOpacity = Merge(Math.Round(OpacitySlider.Value, 2), _loaded.OverlayOpacity, latest.OverlayOpacity);
+            merged.OverlayScale = Merge(_selectedScale, _loaded.OverlayScale, latest.OverlayScale);
+            merged.ShowComponentBreakdown = Merge(BreakdownCheckBox.IsChecked == true, _loaded.ShowComponentBreakdown, latest.ShowComponentBreakdown);
+            merged.SnapToScreenEdges = Merge(SnapEdgesCheckBox.IsChecked == true, _loaded.SnapToScreenEdges, latest.SnapToScreenEdges);
+            merged.NotifyOnDischargeAlert = Merge(NotifyAlertCheckBox.IsChecked == true, _loaded.NotifyOnDischargeAlert, latest.NotifyOnDischargeAlert);
+            merged.StartHidden = Merge(StartHiddenCheckBox.IsChecked == true, _loaded.StartHidden, latest.StartHidden);
+            return merged;
+        }
+
+        var candidate = MergeInto(previous);
+        if (!_applyHotkeyCallback(candidate.ToggleHotkey))
+        {
+            HotkeyParser.TryParse(candidate.ToggleHotkey, out var conflictBinding);
             ShowError(string.Format(T("ValHotkeyBusy"), conflictBinding.DisplayText));
             return false;
         }
 
         try
         {
-            _configService.Save(updated);
-            _loaded = updated.Normalize();
+            var saved = _configService.Update(MergeInto);
+            _loaded = saved;
             _reset = false;
             _initializing = true;
             LoadFields(_loaded);
             _initializing = false;
+            _previewOverlayCallback?.Invoke(null);
         }
         catch (Exception ex)
         {

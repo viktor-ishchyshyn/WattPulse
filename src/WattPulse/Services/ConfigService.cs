@@ -83,6 +83,37 @@ public sealed class ConfigService : IDisposable
         ConfigChanged?.Invoke(this, normalized with { });
     }
 
+    /// <summary>
+    /// Atomically reads the latest valid on-disk config.json, applies a targeted transform,
+    /// and writes back so concurrent manual edits are preserved across UI actions.
+    /// </summary>
+    public AppConfig Update(Func<AppConfig, AppConfig> transform)
+    {
+        AppConfig normalized;
+        lock (_sync)
+        {
+            var baseline = _current with { };
+            if (File.Exists(ConfigFilePath))
+            {
+                try
+                {
+                    baseline = Parse(File.ReadAllText(ConfigFilePath));
+                }
+                catch (JsonException ex)
+                {
+                    PreserveInvalidFile(ex);
+                }
+            }
+
+            normalized = transform(baseline with { }).Normalize();
+            SaveInternal(normalized);
+            _current = normalized;
+        }
+
+        ConfigChanged?.Invoke(this, normalized with { });
+        return normalized with { };
+    }
+
     public void StartWatching()
     {
         var directory = Path.GetDirectoryName(ConfigFilePath);

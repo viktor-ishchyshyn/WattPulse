@@ -20,7 +20,8 @@ internal static class PowerDisplay
 
     public static string Input(PowerStatus status) => Watts(status.PdInputWatts, status.IsAcOnline == true);
 
-    public static string SystemDraw(PowerStatus status) => Watts(status.SystemPowerWatts);
+    public static string SystemDraw(PowerStatus status) =>
+        Watts(status.SystemPowerWatts, estimate: !status.IsUsingBatteryMeasurementForSystem);
 
     public static string Battery(PowerStatus status)
     {

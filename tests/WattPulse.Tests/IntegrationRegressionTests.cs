@@ -1,4 +1,3 @@
-using System.Reflection;
 using System.Security.Principal;
 using System.Windows;
 using System.Windows.Controls;
@@ -128,6 +127,53 @@ public sealed class IntegrationRegressionTests : IDisposable
         Assert.Single(fake.Jobs);
     }
 
+    [Fact]
+    public void PortableUpgradeDetectsDisablesAndMigratesPreviousVersionTask()
+    {
+        var v120 = Path.Combine(_temp, "WattPulse-v1.2.0-win-x64-portable.exe");
+        var v121 = Path.Combine(_temp, "WattPulse-v1.2.1-win-x64-portable.exe");
+        File.WriteAllText(v120, "");
+        File.WriteAllText(v121, "");
+
+        var fake = new FakeTasks();
+        var oldApp = new StartupService(v120, () => fake);
+        var newApp = new StartupService(v121, () => fake);
+        Assert.Equal(oldApp.TaskName, newApp.TaskName);
+
+        Assert.True(oldApp.SetEnabled(true).Success);
+        // New portable version in same directory MUST see that autostart is still active.
+        Assert.True(newApp.Refresh());
+        // Disabling from the new portable version MUST remove the old portable task.
+        Assert.True(newApp.SetEnabled(false).Success);
+        Assert.Empty(fake.Jobs);
+        Assert.False(newApp.Refresh());
+
+        // When old portable binary is deleted after upgrading, Refresh migrates the active task to v1.2.1.
+        Assert.True(oldApp.SetEnabled(true).Success);
+        File.Delete(v120);
+        Assert.True(newApp.Refresh());
+        Assert.Contains("WattPulse-v1.2.1-win-x64-portable.exe", fake.Jobs[newApp.TaskName]);
+    }
+
+    [Fact]
+    public void ConfigUpdatePreservesConcurrentManualEditsOnDisk()
+    {
+        using var config = new ConfigService(ConfigPath);
+        config.LoadOrCreate();
+
+        // Simulate a manual disk edit before FileSystemWatcher has reloaded _current.
+        File.WriteAllText(ConfigPath, "{\"PdLimitWatts\": 120, \"BaseSystemOffset\": 14.5}");
+        var saved = config.Update(c => c with { OverlayLeft = 320, OverlayTop = 48 });
+
+        Assert.Equal(120, saved.PdLimitWatts);
+        Assert.Equal(14.5, saved.BaseSystemOffset);
+        Assert.Equal(320, saved.OverlayLeft);
+        Assert.Equal(48, saved.OverlayTop);
+        var reloaded = config.LoadOrCreate();
+        Assert.Equal(120, reloaded.PdLimitWatts);
+        Assert.Equal(320, reloaded.OverlayLeft);
+    }
+
     [Theory]
     [InlineData(-1922, -10, 200, 90, true, -1914, 6)]
     [InlineData(-110, 1040, 200, 90, false, -200, 950)]
@@ -156,18 +202,63 @@ public sealed class IntegrationRegressionTests : IDisposable
     }
 
     [Fact]
+    public void DeletedLegacyPortableTaskIsMigratedOrNeverReportedAsActive()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var current = Path.Combine(_temp, "WattPulse-v1.2.1-win-x64-portable.exe");
+        var missing = Path.Combine(_temp, "WattPulse-v1.1.0-win-x64-portable.exe");
+        File.WriteAllText(current, "");
+
+        var tasks = new FakeTasks();
+        tasks.Jobs["WattPulse"] = StartupService.BuildTaskXml(missing, _temp, identity.Name);
+
+        var service = new StartupService(current, () => tasks);
+        Assert.True(service.Refresh());
+        Assert.DoesNotContain("WattPulse", tasks.Jobs.Keys);
+        Assert.Contains(tasks.Jobs.Values, xml => xml.Contains(current));
+
+        // If migration cannot write (e.g. non-admin refresh), never report the deleted legacy binary as active.
+        var readOnlyTasks = new ReadOnlyFakeTasks();
+        readOnlyTasks.Jobs["WattPulse"] = StartupService.BuildTaskXml(missing, _temp, identity.Name);
+        var readOnlyService = new StartupService(current, () => readOnlyTasks);
+        Assert.False(readOnlyService.Refresh());
+
+        // If destination TaskName already exists (disabled or another app), Refresh must not overwrite it.
+        var other = Path.Combine(_temp, "Other.exe");
+        File.WriteAllText(other, "");
+        foreach (var existingXml in new[]
+                 {
+                     StartupService.BuildTaskXml(current, _temp, identity.Name).Replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>"),
+                     StartupService.BuildTaskXml(other, _temp, identity.Name)
+                 })
+        {
+            var guardedTasks = new FakeTasks();
+            var guardedService = new StartupService(current, () => guardedTasks);
+            guardedTasks.Jobs["WattPulse"] = StartupService.BuildTaskXml(missing, _temp, identity.Name);
+            guardedTasks.Jobs[guardedService.TaskName] = existingXml;
+
+            Assert.False(guardedService.Refresh());
+            Assert.Equal(existingXml, guardedTasks.Jobs[guardedService.TaskName]);
+        }
+    }
+
+    private sealed class ReadOnlyFakeTasks : IStartupTasks
+    {
+        public Dictionary<string, string> Jobs { get; } = [];
+        public string? Read(string name) => Jobs.GetValueOrDefault(name);
+        public void Register(string name, string xml, string user) => throw new UnauthorizedAccessException();
+        public void Delete(string name) => throw new UnauthorizedAccessException();
+    }
+
+    [Fact]
     public async Task DesktopMissingReadingsRuntimeLanguageAndTrayMerge()
     {
-        var original = Assembly.GetEntryAssembly();
         var savedLanguage = LocalizationService.CurrentLanguage;
-        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var thread = new Thread(() =>
+        try
         {
-            try
+            await WpfTestHost.RunAsync(() =>
             {
-                Assembly.SetEntryAssembly(typeof(App).Assembly);
-                var app = new App();
-                app.InitializeComponent();
+                Assert.IsNotType<App>(Application.Current);
                 LocalizationService.CurrentLanguage = "uk";
                 using var config = new ConfigService(ConfigPath);
                 var cfg = config.LoadOrCreate() with { ToggleHotkey = "None", ShowComponentBreakdown = true };
@@ -224,19 +315,10 @@ public sealed class IntegrationRegressionTests : IDisposable
                 settings.Close();
                 tray.Close();
                 overlay.CloseForShutdown();
-                completion.TrySetResult();
-            }
-            catch (Exception ex) { completion.TrySetException(ex); }
-        }) { IsBackground = true };
-        thread.SetApartmentState(ApartmentState.STA);
-        try
-        {
-            thread.Start();
-            await completion.Task.WaitAsync(TimeSpan.FromSeconds(20));
+            }, timeoutSeconds: 20);
         }
         finally
         {
-            Assembly.SetEntryAssembly(original);
             LocalizationService.CurrentLanguage = savedLanguage;
         }
     }

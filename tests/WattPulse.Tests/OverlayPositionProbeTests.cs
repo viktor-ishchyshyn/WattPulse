@@ -1,7 +1,5 @@
-using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Threading;
 using WattPulse.Models;
 using WattPulse.Services;
 using WattPulse.Views;
@@ -19,31 +17,31 @@ public sealed class OverlayPositionProbeTests
     [Fact]
     public async Task OverlayWindow_PreservesTopLeftSavedPositionAcrossShowLoadedAndUpdates()
     {
-        var original = Assembly.GetEntryAssembly();
-        var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var thread = new Thread(() =>
+        var report = await WpfTestHost.RunAsync(async () =>
         {
-            try
+            Assert.IsNotType<App>(Application.Current);
+
+            var cfg = new AppConfig
             {
-                Assembly.SetEntryAssembly(typeof(App).Assembly);
-                var cfg = new AppConfig
-                {
-                    OverlayLeft = 4.8,
-                    OverlayTop = 4.8,
-                    OverlayPixelLeft = 6,
-                    OverlayPixelTop = 6,
-                    OverlayScale = "Compact",
-                    ToggleHotkey = "None"
-                };
+                OverlayLeft = 4.8,
+                OverlayTop = 4.8,
+                OverlayPixelLeft = 6,
+                OverlayPixelTop = 6,
+                OverlayScale = "Compact",
+                ToggleHotkey = "None"
+            };
 
-                var w = new OverlayWindow(cfg);
-                var log = new System.Text.StringBuilder();
+            var w = new OverlayWindow(cfg);
+            var log = new System.Text.StringBuilder();
+            var rendered = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-                w.SourceInitialized += (_, _) =>
-                    log.AppendLine($"SourceInit: Left={w.Left}, Top={w.Top}, Px=({w.PixelPosition?.X},{w.PixelPosition?.Y})");
-                w.Loaded += (_, _) =>
-                    log.AppendLine($"Loaded:     Left={w.Left}, Top={w.Top}, Px=({w.PixelPosition?.X},{w.PixelPosition?.Y})");
-                w.ContentRendered += (_, _) =>
+            w.SourceInitialized += (_, _) =>
+                log.AppendLine($"SourceInit: Left={w.Left}, Top={w.Top}, Px=({w.PixelPosition?.X},{w.PixelPosition?.Y})");
+            w.Loaded += (_, _) =>
+                log.AppendLine($"Loaded:     Left={w.Left}, Top={w.Top}, Px=({w.PixelPosition?.X},{w.PixelPosition?.Y})");
+            w.ContentRendered += (_, _) =>
+            {
+                try
                 {
                     log.AppendLine($"Rendered:   Left={w.Left}, Top={w.Top}, Px=({w.PixelPosition?.X},{w.PixelPosition?.Y})");
                     var calc = new PowerCalculator();
@@ -61,30 +59,21 @@ public sealed class OverlayPositionProbeTests
                     log.AppendLine($"Updated:    Left={w.Left}, Top={w.Top}, Px=({w.PixelPosition?.X},{w.PixelPosition?.Y})");
                     var px = w.PixelPosition;
                     w.CloseForShutdown();
-                    Dispatcher.CurrentDispatcher.BeginInvokeShutdown(DispatcherPriority.Background);
-                    tcs.TrySetResult($"{log}FINAL_PX=({px?.X},{px?.Y})");
-                };
+                    rendered.TrySetResult($"{log}FINAL_PX=({px?.X},{px?.Y})");
+                }
+                catch (Exception ex)
+                {
+                    w.CloseForShutdown();
+                    rendered.TrySetException(ex);
+                }
+            };
 
-                w.Show();
-                Dispatcher.Run();
-            }
-            catch (Exception ex)
-            {
-                tcs.TrySetException(ex);
-            }
-        }) { IsBackground = true };
-        thread.SetApartmentState(ApartmentState.STA);
-        try
-        {
-            thread.Start();
-            var report = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            _output.WriteLine(report);
-            Assert.Contains("FINAL_PX=(6,6)", report);
-        }
-        finally
-        {
-            Assembly.SetEntryAssembly(original);
-        }
+            w.Show();
+            return await rendered.Task;
+        }, timeoutSeconds: 10);
+
+        _output.WriteLine(report);
+        Assert.Contains("FINAL_PX=(6,6)", report);
     }
 
     [Fact]
@@ -97,8 +86,18 @@ public sealed class OverlayPositionProbeTests
 
         var statusCharging = new PowerStatus { IsAcOnline = true, PdInputWatts = 57.8, SystemPowerWatts = 37.4, NetBatteryWatts = 20.4, BatteryState = BatteryFlowState.Charging };
         Assert.Equal("~58 W", PowerDisplay.Input(statusCharging));
-        Assert.Equal("37 W", PowerDisplay.SystemDraw(statusCharging));
+        Assert.Equal("~37 W", PowerDisplay.SystemDraw(statusCharging));
         Assert.Equal("+20 W", PowerDisplay.Battery(statusCharging));
+
+        var statusMeasuredOnBattery = new PowerStatus
+        {
+            IsAcOnline = false,
+            SystemPowerWatts = 37.4,
+            NetBatteryWatts = -37.4,
+            BatteryState = BatteryFlowState.Discharging,
+            IsUsingBatteryMeasurementForSystem = true
+        };
+        Assert.Equal("37 W", PowerDisplay.SystemDraw(statusMeasuredOnBattery));
 
         var statusSmallNeg = new PowerStatus { NetBatteryWatts = -0.3, BatteryState = BatteryFlowState.Discharging };
         Assert.Equal("0 W", PowerDisplay.Battery(statusSmallNeg));
@@ -136,14 +135,13 @@ public sealed class OverlayPositionProbeTests
     [Fact]
     public async Task SettingsWindow_PreviewsOverlayLiveAndRevertsUnsavedChangesOnClose()
     {
-        var original = Assembly.GetEntryAssembly();
         var tempDir = Directory.CreateTempSubdirectory("WattPulsePreview_").FullName;
-        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var thread = new Thread(() =>
+        try
         {
-            try
+            await WpfTestHost.RunAsync(() =>
             {
-                Assembly.SetEntryAssembly(typeof(App).Assembly);
+                Assert.IsNotType<App>(Application.Current);
+
                 using var cfgSvc = new ConfigService(Path.Combine(tempDir, "config.json"));
                 var saved = cfgSvc.LoadOrCreate() with { OverlayScale = "Normal", OverlayOpacity = 0.88, ToggleHotkey = "None" };
                 cfgSvc.Save(saved);
@@ -152,10 +150,15 @@ public sealed class OverlayPositionProbeTests
                 startup.Refresh();
 
                 AppConfig? lastPreview = null;
+                var previewCleared = false;
                 var promptCount = 0;
                 var settings = new SettingsWindow(
                     cfgSvc, startup, null, _ => true, _ => { },
-                    previewOverlayCallback: p => lastPreview = p,
+                    previewOverlayCallback: p =>
+                    {
+                        lastPreview = p;
+                        if (p is null) previewCleared = true;
+                    },
                     confirmUnsavedCallback: () =>
                     {
                         promptCount++;
@@ -173,25 +176,109 @@ public sealed class OverlayPositionProbeTests
                 Assert.Equal("Large", lastPreview!.OverlayScale);
                 Assert.Equal("Normal", cfgSvc.Current.OverlayScale);
 
-                // Close without clicking Save -> prompts user; choosing No discards & reverts preview to "Normal"
+                // Close without clicking Save -> prompts user; choosing No discards & clears preview
                 settings.Close();
                 Assert.Equal(1, promptCount);
-                Assert.Equal("Normal", lastPreview!.OverlayScale);
-                tcs.TrySetResult();
-            }
-            catch (Exception ex) { tcs.TrySetException(ex); }
-        }) { IsBackground = true };
-        thread.SetApartmentState(ApartmentState.STA);
-        try
-        {
-            thread.Start();
-            await tcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                Assert.True(previewCleared);
+                Assert.Null(lastPreview);
+            });
         }
         finally
         {
-            Assembly.SetEntryAssembly(original);
             Directory.Delete(tempDir, recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task SettingsWindow_CloseWithSavePromptYes_SavesAndClosesCleanly()
+    {
+        var tempDir = Directory.CreateTempSubdirectory("WattPulseCloseSave_").FullName;
+        try
+        {
+            await WpfTestHost.RunAsync(async () =>
+            {
+                Assert.IsNotType<App>(Application.Current);
+
+                using var cfgSvc = new ConfigService(Path.Combine(tempDir, "config.json"));
+                cfgSvc.Save(cfgSvc.LoadOrCreate() with { PdLimitWatts = 65, ToggleHotkey = "None" });
+
+                var startup = new StartupService(Environment.ProcessPath!, () => new DummyTasks());
+                startup.Refresh();
+
+                var settings = new SettingsWindow(
+                    cfgSvc, startup, null, _ => true, _ => { },
+                    confirmUnsavedCallback: () => MessageBoxResult.Yes);
+
+                var closed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                settings.Closed += (_, _) =>
+                {
+                    try
+                    {
+                        Assert.Equal(120, cfgSvc.Current.PdLimitWatts);
+                        closed.TrySetResult(true);
+                    }
+                    catch (Exception ex) { closed.TrySetException(ex); }
+                };
+
+                settings.ContentRendered += (_, _) =>
+                {
+                    settings.PdLimitTextBox.Text = "120";
+                    Assert.True(settings.HasUnsavedChanges);
+                    settings.Close();
+                };
+
+                settings.Show();
+                return await closed.Task;
+            });
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task OverlayWindow_VisualPreviewPersistsAcrossStatusUpdatesUntilCleared()
+    {
+        await WpfTestHost.RunAsync(() =>
+        {
+            Assert.IsNotType<App>(Application.Current);
+
+            var persisted = new AppConfig { ShowComponentBreakdown = false, ToggleHotkey = "None" };
+            var overlay = new OverlayWindow(persisted);
+            var status = new PowerCalculator().Compute(new HardwareSnapshot
+            {
+                IsAcOnline = true,
+                CpuPowerWatts = 20,
+                GpuPowerWatts = 15,
+                BatteryChargeRateWatts = 0
+            }, persisted);
+
+            overlay.UpdateStatus(status, persisted);
+            Assert.Equal(Visibility.Collapsed, overlay.BreakdownText.Visibility);
+
+            overlay.ApplyVisualPreview(persisted with { ShowComponentBreakdown = true });
+            Assert.Equal(Visibility.Visible, overlay.BreakdownText.Visibility);
+
+            // Next polling tick with persisted config must NOT erase the live preview.
+            overlay.UpdateStatus(status, persisted);
+            Assert.Equal(Visibility.Visible, overlay.BreakdownText.Visibility);
+            Assert.Contains("CPU 20 W", overlay.BreakdownText.Text);
+
+            // Clearing preview restores persisted visibility.
+            overlay.ApplyVisualPreview(null);
+            Assert.Equal(Visibility.Collapsed, overlay.BreakdownText.Visibility);
+
+            overlay.CloseForShutdown();
+        });
+    }
+
+    [Fact]
+    public async Task WpfTestHost_TimeoutCoversSynchronousDispatcherWork()
+    {
+        await WpfTestHost.RunAsync(() => { });
+        await Assert.ThrowsAsync<TimeoutException>(() =>
+            WpfTestHost.RunAsync(() => Thread.Sleep(1500), timeoutSeconds: 1));
     }
 
     private sealed class DummyTasks : IStartupTasks
